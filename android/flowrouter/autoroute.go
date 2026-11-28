@@ -238,6 +238,34 @@ func (r *flowRouter) connectWithFallback(
 	timings autoTimings,
 	dial routeDialer,
 ) (routeResult, error) {
+	return r.connectWithFallbackContext(r.context, target, initial, order, probe, timings, dial)
+}
+
+// warpRecoverable: WARP works or is finding a pair, so a failed WARP dial
+// is a passing hiccup. Failed or unavailable WARP may stay down for long, and
+// then the fallback is worth remembering.
+func warpRecoverable(state string) bool {
+	return state == "ok" || state == "searching" || state == "idle"
+}
+
+// waitForWarpSwitchKey marks a dial context whose destination is pinned to
+// WARP: such a dial waits while a backup takes over instead of failing fast.
+type waitForWarpSwitchKey struct{}
+
+func waitsForWarpSwitch(ctx context.Context) bool {
+	wait, _ := ctx.Value(waitForWarpSwitchKey{}).(bool)
+	return wait
+}
+
+func (r *flowRouter) connectWithFallbackContext(
+	parent context.Context,
+	target socksTarget,
+	initial []byte,
+	order []routeKind,
+	probe bool,
+	timings autoTimings,
+	dial routeDialer,
+) (routeResult, error) {
 	result := routeResult{}
 	if len(order) == 0 {
 		return result, errors.New("no route available")
@@ -263,7 +291,7 @@ func (r *flowRouter) connectWithFallback(
 			timeout = 10 * time.Second
 		}
 		attemptDeadline := time.Now().Add(timeout)
-		ctx, cancel := context.WithDeadline(r.context, attemptDeadline)
+		ctx, cancel := context.WithDeadline(parent, attemptDeadline)
 		upstream, err := dial(ctx, route, target)
 		cancel()
 		if err == nil && !last && kind != initialOpaque {
@@ -324,7 +352,7 @@ func formatAttempts(attempts []routeAttempt) string {
 // learnFromResult updates the per-host cache after a connection decision.
 // base is the default order for the destination (without the learned route
 // moved to the front); base[0] is the route used when nothing is learned.
-func (r *flowRouter) learnFromResult(key string, base []routeKind, learned routeKind, hasLearned bool, result routeResult, err error) {
+func (r *flowRouter) learnFromResult(key string, base []routeKind, learned routeKind, hasLearned, pinned bool, result routeResult, err error) {
 	if r.routes == nil || key == "" || len(base) == 0 {
 		return
 	}
@@ -346,6 +374,10 @@ func (r *flowRouter) learnFromResult(key string, base []routeKind, learned route
 			r.routes.forget(key)
 			flowRouterLogf("Auto route forgotten: host=%s default %s works again", key, result.route)
 		}
+	case pinned && result.route != routeWarp && warpRecoverable(r.warpState()):
+		// WARP is up or recovering: a fallback learned now would keep a
+		// pinned destination (Telegram) on a throttled path for hours.
+		flowRouterLogf("Auto route fallback not learned: host=%s via=%s, WARP is %s", key, result.route, r.warpState())
 	default:
 		r.routes.remember(key, result.route)
 		flowRouterLogf("Auto route learned: host=%s via=%s ttl=%s", key, result.route, r.routes.ttl)

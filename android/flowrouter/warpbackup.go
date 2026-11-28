@@ -80,6 +80,7 @@ func (r *flowRouter) switchWarpBackup(dead *warpTunnel, reason string) bool {
 	r.warp = nil
 	r.warpErr = errWarpReselecting
 	r.warpReselecting = true
+	r.warpSwitching = true
 	r.warpMutex.Unlock()
 
 	started := time.Now()
@@ -106,6 +107,7 @@ func (r *flowRouter) switchWarpBackup(dead *warpTunnel, reason string) bool {
 
 	r.warpMutex.Lock()
 	r.warpReselecting = false
+	r.warpSwitching = false
 	if tunnel == nil || r.context.Err() != nil {
 		r.warpBackups = nil
 		r.warpMutex.Unlock()

@@ -52,6 +52,9 @@ type flowRouter struct {
 	// warpDraining is the tunnel an upgrade replaced: its connections finish
 	// there while new ones use the new tunnel.
 	warpDraining *warpTunnel
+	// warpSwitching: a backup is replacing the cut tunnel, which takes a
+	// few seconds; WARP-pinned dials wait for it (dialWarpNetwork).
+	warpSwitching bool
 	// Backups of the live tunnel and their upkeep (warpbackup.go).
 	warpBackups        []warpEvaluation
 	warpLastCut        time.Time
@@ -353,6 +356,9 @@ func (r *flowRouter) handleConnect(client net.Conn, target socksTarget) {
 	useWarp := r.warpRules.matches(host) || targetWarp
 	useByeDPI := r.byeDPIRules.matches(host) || targetByeDPI
 	autoFallback := r.routes != nil && !r.warpRules.all
+	// Pinned: the WARP rules (Telegram and the user's lists) name it, so the
+	// ByeDPI fallback is a stopgap for one connection, not a route to learn.
+	pinned := autoFallback && useWarp
 	base := orderRoutes(baseRouteOrder(useWarp, useByeDPI, autoFallback), 0, false, r.routeAvailable)
 	if !autoFallback {
 		// Keep the fixed routes even if WARP is unavailable; dialing it fails
@@ -368,7 +374,21 @@ func (r *flowRouter) handleConnect(client net.Conn, target socksTarget) {
 	if autoFallback {
 		learned, hasLearned = r.routes.lookup(key)
 	}
+	if pinned && hasLearned && learned != routeWarp && r.warpState() == "ok" {
+		// Learned during a WARP outage (or by an older version, which kept
+		// a fallback through any hiccup for hours): WARP works now.
+		r.routes.forget(key)
+		hasLearned = false
+		flowRouterLogf("Auto route forgotten: host=%s WARP is up again", key)
+	}
 	order := orderRoutes(base, learned, hasLearned, nil)
+	ctx := r.context
+	if pinned && len(order) > 0 && order[0] == routeWarp {
+		// A cut flow fails the first dial; by the next one the tunnel has
+		// usually reconnected or moved to a backup.
+		order = append([]routeKind{routeWarp}, order...)
+		ctx = context.WithValue(ctx, waitForWarpSwitchKey{}, true)
+	}
 	if hasLearned && learned != base[0] {
 		flowRouterLogf("TCP route learned %s: host=%s target=%s", learned, key, target.address())
 	} else if order[0] == routeWarp {
@@ -381,13 +401,13 @@ func (r *flowRouter) handleConnect(client net.Conn, target socksTarget) {
 	if !autoFallback {
 		timings = legacyTimings(r.warpRules.all)
 	}
-	result, err := r.connectWithFallback(target, initial, order, autoFallback, timings, r.dial)
+	result, err := r.connectWithFallbackContext(ctx, target, initial, order, autoFallback, timings, r.dial)
 	if !autoFallback {
 		for _, attempt := range result.attempts {
 			flowRouterLogf("TCP route %s failed: host=%s target=%s: %v", attempt.route, host, target.address(), attempt.err)
 		}
 	} else {
-		r.learnFromResult(key, base, learned, hasLearned, result, err)
+		r.learnFromResult(key, base, learned, hasLearned, pinned, result, err)
 	}
 	if err != nil {
 		return
@@ -514,7 +534,9 @@ func (r *flowRouter) dialWarpNetwork(ctx context.Context, network, target string
 		// one dial has). Auto mode fails fast and falls back to ByeDPI; WARP
 		// mode waits for the tunnel within the dial's own deadline.
 		startSearch := !r.warpReselecting && time.Since(r.warpTried) >= warpRetryInterval
-		waitForTunnel := r.warpRules.all
+		// A destination pinned to WARP also waits while a backup takes over:
+		// seconds, against a fallback that is throttled for it.
+		waitForTunnel := r.warpRules.all || (r.warpSwitching && waitsForWarpSwitch(ctx))
 		err := r.warpErr
 		if err == nil || r.warpReselecting {
 			err = errWarpReselecting
