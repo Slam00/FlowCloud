@@ -37,6 +37,16 @@ class ByeDpiSettingsFragment : PreferenceFragmentCompat() {
         setScreenTitle(R.string.byedpi_category)
         // In WARP mode ByeDPI still carries the WARP registration requests, so its
         // options stay editable; the note says what they affect in each mode.
+        val autoByeDpi = findPreferenceNotNull<SwitchPreference>("auto_byedpi")
+        val auto = sharedPreferences?.transportMode() == TransportMode.Auto
+        autoByeDpi.isEnabled = auto
+        if (auto) {
+            autoByeDpi.setSummaryOn(R.string.auto_byedpi_on)
+            autoByeDpi.setSummaryOff(R.string.auto_byedpi_off)
+        } else {
+            autoByeDpi.setSummaryOn(R.string.auto_byedpi_auto_only)
+            autoByeDpi.setSummaryOff(R.string.auto_byedpi_auto_only)
+        }
         findPreferenceNotNull<Preference>("byedpi_mode_note").setSummary(
             when (sharedPreferences?.transportMode()) {
                 TransportMode.Warp -> R.string.byedpi_note_warp

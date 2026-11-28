@@ -49,6 +49,11 @@
     <string name="ui_editor_summary">Метод обхода, протоколы, прокси</string>
     <string name="command_line_editor_summary">Аргументы ciadpi одной строкой</string>
     <string name="byedpi_hosts_category">Списки хостов</string>
+    <string name="byedpi_auto_category">Режим «Авто»</string>
+    <string name="auto_byedpi_title">Использовать ByeDPI</string>
+    <string name="auto_byedpi_on">Сайты из списков ByeDPI открываются через ByeDPI, он же — запасной путь, если сайт не открылся</string>
+    <string name="auto_byedpi_off">ByeDPI не используется: сайты из всех списков идут через WARP, остальные — напрямую</string>
+    <string name="auto_byedpi_auto_only">Действует только в режиме «Авто»</string>
     <string name="byedpi_note_auto">Режим «Авто»: ByeDPI открывает сайты, которые не работают напрямую. Если ваша стратегия не помогла, пробуются встроенные запасные.</string>
     <string name="byedpi_note_byedpi">Режим ByeDPI: весь трафик идёт через ByeDPI. Если ваша стратегия не помогла, пробуются встроенные запасные.</string>
     <string name="byedpi_note_warp">Режим WARP: сайты открываются через WARP, а ByeDPI нужен только для связи с сервером регистрации WARP.</string>

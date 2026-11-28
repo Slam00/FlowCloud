@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"path/filepath"
@@ -513,5 +514,40 @@ func TestPinnedDialWaitsForBackupSwitch(t *testing.T) {
 	_, err := router.dialWarpNetwork(ctx, "tcp", "149.154.167.51:443")
 	if err == nil || time.Since(started) < 500*time.Millisecond {
 		t.Fatalf("pinned dial returned after %s with %v; want it to wait for the switch", time.Since(started), err)
+	}
+}
+
+func TestAutoWithoutByeDPIDropsByeDPIRoutes(t *testing.T) {
+	router := newHealthTestRouter(t)
+	router.routes = newRouteCache(filepath.Join(t.TempDir(), "routes.json"), time.Hour)
+	order := func(useWarp, useByeDPI bool) []routeKind {
+		return orderRoutes(baseRouteOrder(useWarp, useByeDPI, true), 0, false, router.routeAvailable)
+	}
+	if got := order(false, true); len(got) != 2 || got[0] != routeByeDPI {
+		t.Fatalf("default Auto: ByeDPI list order %v, want ByeDPI first", got)
+	}
+
+	off := false
+	router.options.AutoByeDPI = &off
+	if !router.autoWithoutByeDPI() {
+		t.Fatal("option off, but Auto still uses ByeDPI")
+	}
+	for _, test := range []struct {
+		useWarp, useByeDPI bool
+		want               []routeKind
+	}{
+		{true, false, []routeKind{routeWarp}},
+		{false, false, []routeKind{routeDirect, routeWarp}},
+	} {
+		got := order(test.useWarp, test.useByeDPI)
+		if fmt.Sprint(got) != fmt.Sprint(test.want) {
+			t.Errorf("useWarp=%v useByeDPI=%v: order %v, want %v", test.useWarp, test.useByeDPI, got, test.want)
+		}
+	}
+
+	// WARP mode is not Auto: the option does not apply.
+	router.warpRules.all = true
+	if router.autoWithoutByeDPI() {
+		t.Fatal("the option applied outside Auto")
 	}
 }

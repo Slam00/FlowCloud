@@ -355,6 +355,10 @@ func (r *flowRouter) handleConnect(client net.Conn, target socksTarget) {
 
 	useWarp := r.warpRules.matches(host) || targetWarp
 	useByeDPI := r.byeDPIRules.matches(host) || targetByeDPI
+	if (useByeDPI || isYouTubeHost(host)) && r.autoWithoutByeDPI() {
+		// Auto without ByeDPI: its lists, and YouTube, go through WARP.
+		useWarp, useByeDPI = true, false
+	}
 	autoFallback := r.routes != nil && !r.warpRules.all
 	// Pinned: the WARP rules (Telegram and the user's lists) name it, so the
 	// ByeDPI fallback is a stopgap for one connection, not a route to learn.
@@ -422,21 +426,31 @@ func (r *flowRouter) handleConnect(client net.Conn, target socksTarget) {
 			return
 		}
 	}
+	stats := newConnStats(time.Now())
+	stats.sent(len(initial), stats.started)
+	stats.received(len(result.response), stats.started)
 	if result.initialSent {
 		initial = nil
 	}
+	defer func() {
+		if line := stats.report(result.route, host, target.address(), time.Now()); line != "" {
+			flowRouterLogf("%s", line)
+		}
+	}()
+	countedClient := &countingConn{Conn: client, stats: stats}
+	countedUpstream := &countingConn{Conn: upstream, stats: stats, upstream: true}
 	if autoFallback && result.route != routeWarp && isVideoHost(host) && !useByeDPI && r.routeAvailable(routeWarp) {
-		watched := newStallWatchedConn(upstream)
+		watched := newStallWatchedConn(countedUpstream)
 		stop := watched.watch(videoStallSilence, func() {
 			r.markYouTubeViaWarp(host, result.route)
 			_ = client.Close()
 			_ = upstream.Close()
 		})
 		defer stop()
-		relayTCP(client, watched, initial)
+		relayTCP(countedClient, watched, initial)
 		return
 	}
-	relayTCP(client, upstream, initial)
+	relayTCP(countedClient, countedUpstream, initial)
 }
 
 // legacyTimings reproduces the fixed-route timeouts used outside Auto fallback.
@@ -739,6 +753,9 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 				!r.learnedWarp(host, frame.target.host) {
 				key := routeKey(host, frame.target)
 				switch {
+				case isYouTubeHost(host) && autoQUIC && r.autoWithoutByeDPI():
+					// No ByeDPI to carry its TCP: QUIC goes through WARP too.
+					r.routes.remember(key, routeWarp)
 				case isYouTubeHost(host) && autoQUIC && r.youtubeViaWarp():
 					// TCP through ByeDPI stalled on this network: YouTube uses WARP.
 					r.routes.remember(key, routeWarp)
@@ -758,6 +775,7 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 				}
 			}
 			if r.warpRules.matches(host) || r.warpRules.matches(frame.target.host) ||
+				(r.autoWithoutByeDPI() && (r.byeDPIRules.matches(host) || r.byeDPIRules.matches(frame.target.host))) ||
 				(!r.warpRules.all && r.learnedWarp(host, frame.target.host)) {
 				key := frame.target.address()
 				queued := pendingWarpPacket{

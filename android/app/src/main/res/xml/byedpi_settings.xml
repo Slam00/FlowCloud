@@ -11,6 +11,18 @@
         android:icon="@drawable/ic_info_24" />
 
     <androidx.preference.PreferenceCategory
+        android:title="@string/byedpi_auto_category">
+
+        <SwitchPreference
+            android:key="auto_byedpi"
+            android:title="@string/auto_byedpi_title"
+            android:summaryOn="@string/auto_byedpi_on"
+            android:summaryOff="@string/auto_byedpi_off"
+            android:defaultValue="true" />
+
+    </androidx.preference.PreferenceCategory>
+
+    <androidx.preference.PreferenceCategory
         android:title="@string/byedpi_strategy_category">
 
         <SwitchPreference

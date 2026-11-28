@@ -34,6 +34,10 @@ type routerOptions struct {
 	// no other pair opens the test sites. Absent means DME and LED; an empty
 	// list avoids nothing.
 	AvoidColos *[]string `json:"avoid_colos,omitempty"`
+	// AutoByeDPI false makes Auto mode work without ByeDPI: the ByeDPI lists
+	// go through WARP like the WARP lists, and no destination falls back to
+	// ByeDPI. Absent means true.
+	AutoByeDPI *bool `json:"auto_byedpi,omitempty"`
 }
 
 func parseRouterOptions(text string) (routerOptions, error) {
@@ -325,10 +329,19 @@ func (r *flowRouter) connectWithFallbackContext(
 }
 
 func (r *flowRouter) routeAvailable(route routeKind) bool {
-	if route == routeWarp {
+	switch route {
+	case routeWarp:
 		return r.warpConfig.available()
+	case routeByeDPI:
+		return !r.autoWithoutByeDPI()
 	}
 	return true
+}
+
+// autoWithoutByeDPI: Auto mode set to route without ByeDPI (AutoByeDPI).
+func (r *flowRouter) autoWithoutByeDPI() bool {
+	return r.routes != nil && !r.warpRules.all && r.options.AutoByeDPI != nil && !*r.options.AutoByeDPI &&
+		r.warpConfig.available()
 }
 
 func routeKey(host string, target socksTarget) string {
