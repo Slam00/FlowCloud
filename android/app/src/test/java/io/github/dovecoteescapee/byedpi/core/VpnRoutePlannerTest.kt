@@ -41,6 +41,19 @@ class VpnRoutePlannerTest {
     }
 
     @Test
+    fun ipv6DisabledEmitsNoIpv6Routes() {
+        val defaultPlan = VpnRoutePlanner.plan(allowLan = false, includeIpv6 = false, dnsServers = listOf("1.1.1.1"))
+        assertEquals(listOf(VpnRoutePlanner.Cidr("0.0.0.0", 0, false)), defaultPlan.includedV4)
+        assertTrue(defaultPlan.includedV6.isEmpty())
+        assertTrue(defaultPlan.excludedV6.isEmpty())
+
+        val lanPlan = VpnRoutePlanner.plan(allowLan = true, includeIpv6 = false, dnsServers = listOf("1.1.1.1"))
+        assertTrue(lanPlan.includedV4.isNotEmpty())
+        assertTrue(lanPlan.includedV6.isEmpty())
+        assertTrue(lanPlan.excludedV6.isEmpty())
+    }
+
+    @Test
     fun appBypassSanitizeFiltersInvalidAndSelf() {
         val cleaned = AppBypassRepository.sanitize(
             setOf("com.example.app", "local.flowcloud.android", "bad pkg", "*", "org.telegram.messenger"),

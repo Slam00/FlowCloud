@@ -249,24 +249,31 @@ class DnsOverHttpsProxy(context: Context) {
         } catch (_: RejectedExecutionException) {
             return null
         }
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(7)
+        // In Auto mode (allowPlaintextFallback=true), bound the DoH wait to 2.5s so
+        // physical DNS fallback still completes inside Android's 5s resolver timeout
+        // when the ISP blocks or throttles DoH. In WARP-only mode, allow up to 5s
+        // for DoH and never leak plaintext DNS.
+        val dohBudgetMs = if (allowPlaintextFallback) 2_500L else 5_000L
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(dohBudgetMs)
+        var interrupted = false
         try {
-            repeat(futures.size) {
+            for (i in futures.indices) {
                 val remaining = deadline - System.nanoTime()
-                if (remaining <= 0) return null
-                val future = completion.poll(remaining, TimeUnit.NANOSECONDS) ?: return null
+                if (remaining <= 0) break
+                val future = completion.poll(remaining, TimeUnit.NANOSECONDS) ?: break
                 val response = runCatching { future.get() }.getOrNull()
                 if (response != null) return response
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            return null
+            interrupted = true
         } finally {
             activeCalls.forEach { runCatching { it.cancel() } }
             futures.forEach { it.cancel(true) }
         }
-        // Only fall back to plaintext physical DNS if ALL DoH providers failed and
-        // plaintext fallback is explicitly permitted (never racing DoH at 600ms).
+        if (interrupted) return null
+        // Fall back to physical network DNS only after DoH failed or exceeded its
+        // budget and plaintext fallback is permitted (never in WARP-only mode).
         if (allowPlaintextFallback && !Thread.currentThread().isInterrupted) {
             return requestViaUnderlyingNetwork(query)
         }

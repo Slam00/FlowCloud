@@ -1164,18 +1164,19 @@ class ByeDpiVpnService : LifecycleVpnService() {
         )
 
         builder.addAddress("10.10.10.10", 32)
-            .addAddress("fd00::1", 128)
             .setBlocking(false)
             .setMtu(mtu)
+        if (ipv6) {
+            builder.addAddress("fd00::1", 128)
+        }
 
-        // Always capture IPv6 routes into TUN (even when ipv6_enable=false) so dual-stack
-        // IPv6 traffic never leaks directly outside the VPN; when ipv6 is off, flowrouter
-        // drops IPv6 and clients fall back cleanly to IPv4 via Happy Eyeballs.
         val dnsList = if (dns.isNotBlank()) listOf(dns) else emptyList()
-        val routePlan = VpnRoutePlanner.plan(allowLan = allowLan, includeIpv6 = true, dnsServers = dnsList)
+        val routePlan = VpnRoutePlanner.plan(allowLan = allowLan, includeIpv6 = ipv6, dnsServers = dnsList)
         if (allowLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             builder.addRoute("0.0.0.0", 0)
-            builder.addRoute("::", 0)
+            if (ipv6) {
+                builder.addRoute("::", 0)
+            }
             (routePlan.excludedV4 + routePlan.excludedV6).forEach { cidr ->
                 VpnRoutePlanner.parseNumericAddress(cidr.address)?.let { addr ->
                     builder.excludeRoute(IpPrefix(addr, cidr.prefixLength))

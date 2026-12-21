@@ -490,10 +490,7 @@ func httpsCheck(ctx context.Context, tunnel *warpTunnel, address, host, path str
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
 	}
-	secure := tls.Client(connection, &tls.Config{
-		ServerName: host,
-		MinVersion: tls.VersionTLS12,
-	})
+	secure := tls.Client(connection, probeTLSConfig(host))
 	if err = secure.HandshakeContext(ctx); err != nil {
 		return err
 	}

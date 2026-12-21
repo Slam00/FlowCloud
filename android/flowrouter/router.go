@@ -361,6 +361,17 @@ func (r *flowRouter) handle(connection net.Conn) {
 }
 
 func (r *flowRouter) handleConnect(client net.Conn, target socksTarget) {
+	targetWarp := r.warpRules.matches(target.host)
+	targetByeDPI := r.byeDPIRules.matches(target.host)
+	// Reject IPv6 literals that would go exclusively through the IPv4-only WARP
+	// tunnel BEFORE sending a provisional SOCKS5 success, so tun2socks issues an
+	// immediate TCP RST and dual-stack apps (Telegram, Instagram) switch to IPv4.
+	if ip := net.ParseIP(target.host); ip != nil && ip.To4() == nil {
+		if r.warpRules.all || targetWarp || r.autoWithoutByeDPI() {
+			_ = writeSocksReply(client, 4, nil)
+			return
+		}
+	}
 	// tun2socks only releases application data after a successful SOCKS reply.
 	// A provisional success lets us inspect TLS SNI/HTTP Host before choosing
 	// ByeDPI or WARP inside this single Android VPN service.
@@ -370,8 +381,6 @@ func (r *flowRouter) handleConnect(client net.Conn, target socksTarget) {
 	// Telegram and other IP/CIDR rules can be selected immediately. Waiting for
 	// an SNI that will never exist delays native protocols and can make clients
 	// abandon an otherwise healthy connection.
-	targetWarp := r.warpRules.matches(target.host)
-	targetByeDPI := r.byeDPIRules.matches(target.host)
 	var initial []byte
 	var host string
 	if !targetWarp && !targetByeDPI {

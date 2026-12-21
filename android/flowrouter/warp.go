@@ -304,10 +304,7 @@ func probeWarpRoute(ctx context.Context, tunnel *warpTunnel, target string) erro
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
 	}
-	secure := tls.Client(connection, &tls.Config{
-		ServerName: "www.youtube.com",
-		MinVersion: tls.VersionTLS12,
-	})
+	secure := tls.Client(connection, probeTLSConfig("www.youtube.com"))
 	if err = secure.HandshakeContext(ctx); err != nil {
 		return fmt.Errorf("YouTube TLS probe: %w", err)
 	}
@@ -324,8 +321,8 @@ func probeWarpRoute(ctx context.Context, tunnel *warpTunnel, target string) erro
 	return nil
 }
 
-// isExpectedHTTPStatus accepts 2xx/3xx HTTP responses and rejects DPI/censorship
-// error pages (e.g. 403/451/5xx) or malformed lines.
+// isExpectedHTTPStatus accepts 2xx/3xx HTTP responses (plus 429 rate-limits on
+// shared WARP exits) and rejects 5xx/DPI error pages or malformed lines.
 func isExpectedHTTPStatus(statusLine string) bool {
 	if !strings.HasPrefix(statusLine, "HTTP/") {
 		return false
@@ -334,7 +331,8 @@ func isExpectedHTTPStatus(statusLine string) bool {
 	if len(fields) < 2 || len(fields[1]) != 3 {
 		return false
 	}
-	return fields[1][0] == '2' || fields[1][0] == '3'
+	code := fields[1]
+	return code[0] == '2' || code[0] == '3' || code == "429"
 }
 
 func openWarp(
