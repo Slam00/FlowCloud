@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"net"
 	"strings"
@@ -21,7 +22,9 @@ func buildDNSQuery(host string) ([]byte, bool) {
 		return nil, false
 	}
 	packet := make([]byte, 12)
-	binary.BigEndian.PutUint16(packet[0:2], uint16(time.Now().UnixNano()))
+	if _, err := rand.Read(packet[0:2]); err != nil {
+		binary.BigEndian.PutUint16(packet[0:2], uint16(time.Now().UnixNano()))
+	}
 	binary.BigEndian.PutUint16(packet[2:4], 0x0100) // recursion desired
 	binary.BigEndian.PutUint16(packet[4:6], 1)
 	for _, label := range strings.Split(host, ".") {
@@ -57,6 +60,7 @@ func parseDNSMessage(packet []byte) (dnsMessage, bool) {
 		position = next + 4
 	}
 	minimumTTL := uint32(0)
+	hasTTL := false
 	for i := 0; i < answerCount; i++ {
 		_, next, ok := readDNSName(packet, position, 0)
 		if !ok || next+10 > len(packet) {
@@ -80,8 +84,9 @@ func parseDNSMessage(packet []byte) (dnsMessage, bool) {
 			}
 			if address != nil {
 				message.addresses = append(message.addresses, address.String())
-				if minimumTTL == 0 || ttl < minimumTTL {
+				if !hasTTL || ttl < minimumTTL {
 					minimumTTL = ttl
+					hasTTL = true
 				}
 			}
 		}

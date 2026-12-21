@@ -18,18 +18,21 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 class ByeDpiProxyService : LifecycleService() {
     private var proxy = ByeDpiProxy()
+    @Volatile
     private var proxyJob: Job? = null
+    @Volatile
+    private var status: ServiceStatus = ServiceStatus.Disconnected
+    private val sessionGeneration = AtomicLong(0L)
     private val mutex = Mutex()
 
     companion object {
         private val TAG: String = ByeDpiProxyService::class.java.simpleName
         private const val FOREGROUND_SERVICE_ID: Int = 2
         private const val NOTIFICATION_CHANNEL_ID: String = "ByeDPI Proxy"
-
-        private var status: ServiceStatus = ServiceStatus.Disconnected
     }
 
     override fun onCreate() {
@@ -45,23 +48,41 @@ class ByeDpiProxyService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
         return when (val action = intent?.action) {
             START_ACTION -> {
-                lifecycleScope.launch { start() }
-                START_STICKY
+                // Must enter foreground synchronously before any async startProxy work
+                // so a startup error cannot trigger ForegroundServiceDidNotStartInTimeException.
+                startForeground()
+                val gen = sessionGeneration.incrementAndGet()
+                lifecycleScope.launch { start(gen) }
+                START_NOT_STICKY
             }
 
             STOP_ACTION -> {
-                lifecycleScope.launch { stop() }
+                val gen = sessionGeneration.incrementAndGet()
+                lifecycleScope.launch { stop(gen) }
                 START_NOT_STICKY
             }
 
             else -> {
-                Log.w(TAG, "Unknown action: $action")
+                Log.w(TAG, "Unknown or null action: $action")
+                if (status == ServiceStatus.Disconnected) stopSelf()
                 START_NOT_STICKY
             }
         }
     }
 
-    private suspend fun start() {
+    override fun onDestroy() {
+        sessionGeneration.incrementAndGet()
+        if (proxyJob != null) {
+            runCatching { proxy.stopProxy() }
+            proxyJob = null
+        }
+        if (status != ServiceStatus.Disconnected) {
+            updateStatus(ServiceStatus.Disconnected)
+        }
+        super.onDestroy()
+    }
+
+    private suspend fun start(gen: Long) {
         Log.i(TAG, "Starting")
 
         if (status == ServiceStatus.Connected) {
@@ -71,14 +92,17 @@ class ByeDpiProxyService : LifecycleService() {
 
         try {
             mutex.withLock {
-                startProxy()
+                if (sessionGeneration.get() != gen) return@withLock
+                startProxy(gen)
             }
+            if (sessionGeneration.get() != gen) return
             updateStatus(ServiceStatus.Connected)
-            startForeground()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start proxy", e)
-            updateStatus(ServiceStatus.Failed)
-            stop()
+            if (sessionGeneration.get() == gen) {
+                updateStatus(ServiceStatus.Failed)
+                stop(gen)
+            }
         }
     }
 
@@ -95,22 +119,23 @@ class ByeDpiProxyService : LifecycleService() {
         }
     }
 
-    private suspend fun stop() {
-        Log.i(TAG, "Stopping VPN")
+    private suspend fun stop(gen: Long) {
+        Log.i(TAG, "Stopping proxy")
 
         mutex.withLock {
             stopProxy()
         }
-        updateStatus(ServiceStatus.Disconnected)
-        stopSelf()
+        if (sessionGeneration.get() == gen) {
+            updateStatus(ServiceStatus.Disconnected)
+            stopSelf()
+        }
     }
 
-    private suspend fun startProxy() {
+    private suspend fun startProxy(gen: Long) {
         Log.i(TAG, "Starting proxy")
 
         if (proxyJob != null) {
-            Log.w(TAG, "Proxy fields not null")
-            throw IllegalStateException("Proxy fields not null")
+            stopProxy()
         }
 
         proxy = ByeDpiProxy()
@@ -120,11 +145,14 @@ class ByeDpiProxyService : LifecycleService() {
             val code = proxy.startProxy(preferences)
 
             withContext(Dispatchers.Main) {
+                if (sessionGeneration.get() != gen) return@withContext
                 if (code != 0) {
                     Log.e(TAG, "Proxy stopped with code $code")
                     updateStatus(ServiceStatus.Failed)
+                    stopSelf()
                 } else {
                     updateStatus(ServiceStatus.Disconnected)
+                    stopSelf()
                 }
             }
         }
@@ -135,13 +163,13 @@ class ByeDpiProxyService : LifecycleService() {
     private suspend fun stopProxy() {
         Log.i(TAG, "Stopping proxy")
 
-        if (status == ServiceStatus.Disconnected) {
+        val job = proxyJob ?: run {
             Log.w(TAG, "Proxy already disconnected")
             return
         }
 
-        proxy.stopProxy()
-        proxyJob?.join()
+        runCatching { proxy.stopProxy() }
+        job.join()
         proxyJob = null
 
         Log.i(TAG, "Proxy stopped")
@@ -159,10 +187,7 @@ class ByeDpiProxyService : LifecycleService() {
             when (newStatus) {
                 ServiceStatus.Connected -> AppStatus.Running
                 ServiceStatus.Disconnected,
-                ServiceStatus.Failed -> {
-                    proxyJob = null
-                    AppStatus.Halted
-                }
+                ServiceStatus.Failed -> AppStatus.Halted
             },
             Mode.Proxy
         )
@@ -173,7 +198,7 @@ class ByeDpiProxyService : LifecycleService() {
                 ServiceStatus.Disconnected -> STOPPED_BROADCAST
                 ServiceStatus.Failed -> FAILED_BROADCAST
             }
-        )
+        ).setPackage(packageName)
         intent.putExtra(SENDER, Sender.Proxy.ordinal)
         sendBroadcast(intent)
     }

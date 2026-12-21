@@ -270,12 +270,32 @@ func (c *routeCache) size() int {
 }
 
 func writeFileAtomic(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	temporary := path + ".tmp"
-	if err := os.WriteFile(temporary, data, 0o600); err != nil {
+	file, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(temporary, path)
+	temporary := file.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(temporary)
+		}
+	}()
+	if _, err = file.Write(data); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err = file.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(temporary, 0o600)
+	if err = os.Rename(temporary, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

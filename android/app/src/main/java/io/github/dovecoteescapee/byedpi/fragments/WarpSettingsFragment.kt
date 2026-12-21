@@ -20,5 +20,7 @@ class WarpSettingsFragment : PreferenceFragmentCompat() {
         val warpUsed = sharedPreferences?.transportMode() != TransportMode.ByeDpi
         findPreferenceNotNull<Preference>("warp_mode_note").isVisible = !warpUsed
         findPreferenceNotNull<Preference>("warp_avoid_colos").isEnabled = warpUsed
+        findPreferenceNotNull<Preference>("warp_masque_sni").isEnabled = warpUsed
+        findPreferenceNotNull<Preference>("warp_masque_l4").isEnabled = warpUsed
     }
 }

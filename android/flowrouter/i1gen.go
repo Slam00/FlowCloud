@@ -190,11 +190,12 @@ func genSTUNI1(rng *mrand.Rand, _ string) (string, error) {
 }
 
 const (
-	quicVersion1     = 1
-	quicTagLen       = 16
-	quicHelloRandLen = 32
-	quicSampleEnd    = 20
-	tlsHandshakeHead = 6
+	quicVersion1       = 1
+	quicTagLen         = 16
+	quicHelloRandLen   = 32
+	quicSampleEnd      = 20
+	tlsHandshakeHead   = 6
+	quicMinInitialSize = 1200
 )
 
 var quicInitialSalt = []byte{
@@ -203,19 +204,26 @@ var quicInitialSalt = []byte{
 }
 
 // genQUICI1 builds a real, correctly protected QUIC v1 Initial carrying a TLS
-// ClientHello for sni, then marks the ClientHello random and the AEAD tag as
-// random so every handshake sends a fresh-looking Initial.
+// ClientHello for sni padded to RFC 9000's 1200-byte minimum, then marks the
+// ClientHello random and the AEAD tag as random so every handshake sends a
+// fresh-looking Initial.
 func genQUICI1(_ *mrand.Rand, sni string) (string, error) {
 	dcid := randomBytes(1)
 	pkn := []byte{0}
 	hello := tlsClientHello(sni)
-	payload := quicCryptoFrame(hello)
+	cryptoFrame := quicCryptoFrame(hello)
+	payload := cryptoFrame
+	// Pad with QUIC PADDING frames (0x00) so the finished Initial packet is >=1200 bytes.
+	const minPayloadFor1200 = quicMinInitialSize - 12 - quicTagLen
+	if need := minPayloadFor1200 - len(payload); need > 0 {
+		payload = append(payload, make([]byte, need)...)
+	}
 
 	packet, headerLen, err := quicInitialPacket(dcid, pkn, payload)
 	if err != nil {
 		return "", err
 	}
-	parts := quicCutParts(len(payload)-len(hello), len(hello), len(pkn), headerLen)
+	parts := quicCutParts(len(cryptoFrame)-len(hello), len(hello), len(payload)-len(cryptoFrame), len(pkn), headerLen)
 	return quicToCPS(packet, parts), nil
 }
 
@@ -318,14 +326,14 @@ func tlsClientHello(sni string) []byte {
 // quicCutParts returns alternating keep/randomize byte counts over the finished
 // packet. The static prefix must cover the header protection sample, so the
 // first cut never starts before ciphertext byte 20-len(pkn).
-func quicCutParts(frameHeaderLen, helloLen, pknLen, headerLen int) []int {
+func quicCutParts(frameHeaderLen, helloLen, paddingLen, pknLen, headerLen int) []int {
 	keep := frameHeaderLen + tlsHandshakeHead
 	randomized := quicHelloRandLen
 	if short := quicSampleEnd - pknLen - keep; short > 0 {
 		keep += short
 		randomized -= short
 	}
-	return []int{headerLen + keep, randomized, helloLen - tlsHandshakeHead - quicHelloRandLen, quicTagLen}
+	return []int{headerLen + keep, randomized, helloLen - tlsHandshakeHead - quicHelloRandLen + paddingLen, quicTagLen}
 }
 
 func quicToCPS(packet []byte, parts []int) string {

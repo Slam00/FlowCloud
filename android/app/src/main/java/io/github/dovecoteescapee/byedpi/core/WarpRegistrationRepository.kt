@@ -144,6 +144,15 @@ class WarpRegistrationRepository(context: Context) {
 
         /** Serializes profile changes made from the VPN start path and background work. */
         private val lock = Any()
+
+        /** Shared base OkHttpClient so short-lived registrations do not leak thread pools. */
+        private val baseHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(6, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .callTimeout(12, TimeUnit.SECONDS)
+                .build()
+        }
     }
 
     private val store = WarpProfileStore(context.getSharedPreferences("warp", Context.MODE_PRIVATE))
@@ -160,7 +169,7 @@ class WarpRegistrationRepository(context: Context) {
     private fun randomBase64(size: Int): String =
         Base64.encodeToString(ByteArray(size).also(random::nextBytes), Base64.NO_WRAP)
 
-    private fun client(byeDpiPort: Int?): OkHttpClient = OkHttpClient.Builder()
+    private fun client(byeDpiPort: Int?): OkHttpClient = baseHttpClient.newBuilder()
         .apply {
             if (byeDpiPort != null) {
                 // ByeDPI resolves the host remotely and splits the TLS ClientHello,
@@ -168,9 +177,6 @@ class WarpRegistrationRepository(context: Context) {
                 proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved("127.0.0.1", byeDpiPort)))
             }
         }
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
-        .callTimeout(12, TimeUnit.SECONDS)
         .build()
 
     /** Every (transport, host) pair, most likely to work first. */
@@ -320,7 +326,7 @@ class WarpRegistrationRepository(context: Context) {
      * day at most: a device Cloudflare stopped serving fails every endpoint.
      * Returns true when the profile changed.
      */
-    fun reportWarpState(engineState: String, byeDpiPort: Int): Boolean {
+    fun reportWarpState(engineState: String, byeDpiPort: Int): Boolean = synchronized(lock) {
         when (engineState) {
             "ok" -> {
                 state.edit().putInt("consecutive_failures", 0).apply()
@@ -336,11 +342,54 @@ class WarpRegistrationRepository(context: Context) {
         if (failures < ROTATE_AFTER_FAILURES || now - lastRotation < ROTATE_MIN_INTERVAL_MS) {
             return false
         }
-        state.edit().putLong("last_rotation_at", now).putInt("consecutive_failures", 0).apply()
         return runCatching { rotateKey(byeDpiPort) }
-            .onSuccess { Log.i(TAG, "WARP key rotated after $failures failed starts") }
-            .onFailure { Log.w(TAG, "WARP key rotation failed", it) }
+            .onSuccess {
+                state.edit().putLong("last_rotation_at", now).putInt("consecutive_failures", 0).apply()
+                Log.i(TAG, "WARP key rotated after $failures failed starts")
+            }
+            .onFailure { Log.w(TAG, "WARP key rotation failed; will retry on next start", it) }
             .isSuccess
+    }
+
+    /**
+     * Refreshes the stored MASQUE peer SPKI public key and interface addresses via
+     * an authenticated GET /reg/{id} (adopted from usque-app's pin_refresh flow) so
+     * Cloudflare server key rotations never permanently break cached profiles.
+     */
+    fun refreshMasquePeerKey(byeDpiPort: Int): Boolean = synchronized(lock) {
+        val existing = store.load() ?: return false
+        val masque = existing.masque ?: return false
+        if (masque.id.isBlank() || masque.token.isBlank()) return false
+        val refreshed = runCatching {
+            firstWorking(apis(byeDpiPort, MASQUE_API_VERSION), "MASQUE pin refresh") { api ->
+                val request = Request.Builder()
+                    .url("${api.baseUrl}/${masque.id}")
+                    .header("User-Agent", MASQUE_USER_AGENT)
+                    .header("CF-Client-Version", MASQUE_CLIENT_VERSION)
+                    .header("Authorization", "Bearer ${masque.token}")
+                    .get()
+                    .build()
+                api.client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful || body.isBlank()) {
+                        throw IllegalStateException("HTTP ${response.code}")
+                    }
+                    val json = JSONObject(body)
+                    val config = json.getJSONObject("config")
+                    val peerKey = config.getJSONArray("peers").getJSONObject(0).getString("public_key")
+                    val addresses = config.getJSONObject("interface").getJSONObject("addresses")
+                    masque.copy(
+                        peerPublicKey = peerKey,
+                        addressV4 = addresses.optString("v4").ifBlank { masque.addressV4 },
+                        addressV6 = addresses.optString("v6").ifBlank { masque.addressV6 },
+                    )
+                }
+            }
+        }.onFailure { Log.w(TAG, "MASQUE peer key refresh failed", it) }.getOrNull() ?: return false
+        if (refreshed == masque) return false
+        store.save(existing.copy(masque = refreshed))
+        Log.i(TAG, "MASQUE peer public key refreshed")
+        true
     }
 
     /**

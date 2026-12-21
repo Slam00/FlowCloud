@@ -148,3 +148,30 @@ func TestEndpointCacheKeepsTransportsApart(t *testing.T) {
 		t.Fatalf("entries = %+v, want one per transport", entries)
 	}
 }
+
+func TestMasqueH2ExcludesDotOneAndDefaultSNI(t *testing.T) {
+	if effectiveMasqueSNI() != "speed.cloudflare.com" {
+		t.Fatalf("default SNI = %q, want speed.cloudflare.com", effectiveMasqueSNI())
+	}
+	setMasqueSNI("custom.example.com")
+	defer setMasqueSNI("")
+	if effectiveMasqueSNI() != "custom.example.com" {
+		t.Fatalf("override SNI = %q", effectiveMasqueSNI())
+	}
+	rng := mrand.New(mrand.NewSource(42))
+	for range 200 {
+		for _, candidate := range buildMasqueCandidates(nil, "wifi", rng) {
+			if candidate.transport != transportMasqueH2 {
+				continue
+			}
+			host, _, _ := net.SplitHostPort(candidate.endpoint)
+			addr := netip.MustParseAddr(host).As4()
+			if addr[3] == 1 {
+				t.Fatalf("H2 candidate %s must not pick .1", candidate.endpoint)
+			}
+		}
+	}
+	if !slices.Contains(masqueH3Hosts, "162.159.199.1") || !slices.Contains(masqueH3Hosts, "162.159.199.2") {
+		t.Fatalf("masqueH3Hosts = %v, want 162.159.199.{1,2} included", masqueH3Hosts)
+	}
+}

@@ -51,21 +51,26 @@ object ServiceManager {
         val (_, mode) = appStatus
         setStatus(AppStatus.Disconnecting, mode)
         try {
-        when (mode) {
-            Mode.VPN -> {
-                Log.i(TAG, "Stopping VPN")
-                val intent = Intent(context, ByeDpiVpnService::class.java)
-                intent.action = STOP_ACTION
-                ContextCompat.startForegroundService(context, intent)
+            // Never call startForegroundService() for STOP_ACTION: on Android 8–14 if the
+            // service is already dead or not foreground, that triggers
+            // ForegroundServiceDidNotStartInTimeException / ForegroundServiceStartNotAllowedException.
+            val serviceClass = when (mode) {
+                Mode.VPN -> {
+                    Log.i(TAG, "Stopping VPN")
+                    ByeDpiVpnService::class.java
+                }
+                Mode.Proxy -> {
+                    Log.i(TAG, "Stopping proxy")
+                    ByeDpiProxyService::class.java
+                }
             }
-
-            Mode.Proxy -> {
-                Log.i(TAG, "Stopping proxy")
-                val intent = Intent(context, ByeDpiProxyService::class.java)
-                intent.action = STOP_ACTION
-                ContextCompat.startForegroundService(context, intent)
-            }
-        }
+            val intent = Intent(context, serviceClass).apply { action = STOP_ACTION }
+            runCatching { context.startService(intent) }
+                .onFailure { error ->
+                    Log.w(TAG, "Failed to deliver STOP_ACTION; stopping service directly", error)
+                    runCatching { context.stopService(Intent(context, serviceClass)) }
+                    setStatus(AppStatus.Halted, mode)
+                }
         } catch (error: Exception) {
             setStatus(AppStatus.Halted, mode)
             throw error

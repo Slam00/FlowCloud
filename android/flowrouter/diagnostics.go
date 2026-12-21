@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 var flowRouterLogSink = func(message string) {
@@ -19,8 +20,34 @@ var flowRouterDiagnostics struct {
 
 const flowRouterDiagnosticsLimit = 1024
 
+// sanitizeJNIUTF8 ensures strings passed across JNI NewStringUTF contain only
+// valid BMP UTF-8 without NUL bytes or 4-byte supplementary codepoints that can
+// trigger Android ART Modified-UTF-8 aborts.
+func sanitizeJNIUTF8(value string) string {
+	if value == "" {
+		return ""
+	}
+	var out strings.Builder
+	out.Grow(len(value))
+	for i := 0; i < len(value); {
+		r, size := utf8.DecodeRuneInString(value[i:])
+		if r == utf8.RuneError && size == 1 {
+			out.WriteByte('?')
+			i++
+			continue
+		}
+		if r == 0 || r > 0xFFFF || (r < 0x20 && r != '\n' && r != '\t') {
+			out.WriteByte(' ')
+		} else {
+			out.WriteRune(r)
+		}
+		i += size
+	}
+	return out.String()
+}
+
 func flowRouterLogf(format string, args ...any) {
-	message := fmt.Sprintf(format, args...)
+	message := sanitizeJNIUTF8(fmt.Sprintf(format, args...))
 	entry := fmt.Sprintf("%s FlowRouter: %s", time.Now().Format("2006-01-02 15:04:05.000"), message)
 	flowRouterDiagnostics.Lock()
 	flowRouterDiagnostics.entries = append(flowRouterDiagnostics.entries, entry)
@@ -40,5 +67,5 @@ func drainFlowRouterDiagnostics() string {
 	}
 	result := strings.Join(flowRouterDiagnostics.entries, "\n") + "\n"
 	flowRouterDiagnostics.entries = flowRouterDiagnostics.entries[:0]
-	return result
+	return sanitizeJNIUTF8(result)
 }

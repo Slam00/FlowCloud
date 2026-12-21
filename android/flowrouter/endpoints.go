@@ -222,11 +222,12 @@ const poolColosMax = 512
 // next start probes known-good pairs first. A nil cache is valid and stores
 // nothing.
 type endpointCache struct {
-	path    string
-	mutex   sync.Mutex
-	entries []cachedEndpoint
-	colos   map[string]string
-	now     func() time.Time
+	path      string
+	mutex     sync.Mutex
+	saveMutex sync.Mutex
+	entries   []cachedEndpoint
+	colos     map[string]string
+	now       func() time.Time
 }
 
 func poolColoKey(network, endpoint string) string {
@@ -273,23 +274,47 @@ func (c *endpointCache) noteColo(network, endpoint, colo string) {
 	}
 }
 
-// rememberEvaluated stores a pair with its location and site result.
+// rememberEvaluated stores a pair with its location and site result in one save.
 func (c *endpointCache) rememberEvaluated(network string, candidate warpCandidate, latency time.Duration, colo string, sites bool) {
 	if c == nil {
 		return
 	}
-	c.remember(network, candidate, latency)
 	c.mutex.Lock()
-	key := cacheKey(network, candidate.transport, candidate.endpoint)
+	entry := cachedEndpoint{
+		Endpoint:  candidate.endpoint,
+		Network:   network,
+		Transport: candidate.transport,
+		Profile:   candidate.profile,
+		LatencyMs: latency.Milliseconds(),
+		OKAt:      c.now().Unix(),
+		Colo:      colo,
+		Sites:     sites,
+	}
+	replaced := false
 	for index := range c.entries {
-		if c.entries[index].key() == key {
-			c.entries[index].Colo = colo
-			c.entries[index].Sites = sites
+		if c.entries[index].key() == entry.key() {
+			c.entries[index] = entry
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		c.entries = append(c.entries, entry)
+	}
+	c.sortLocked()
+	if len(c.entries) > endpointCacheMax {
+		c.entries = c.entries[:endpointCacheMax]
+	}
+	if coloKey := poolColoKey(network, candidate.endpoint); coloKey != "" && colo != "" {
+		if c.colos == nil {
+			c.colos = map[string]string{}
+		}
+		if _, known := c.colos[coloKey]; known || len(c.colos) < poolColosMax {
+			c.colos[coloKey] = colo
 		}
 	}
 	c.mutex.Unlock()
 	c.save()
-	c.noteColo(network, candidate.endpoint, colo)
 }
 
 // sitesFailed clears the site flag of a pair that did not carry traffic for
@@ -477,6 +502,8 @@ func (c *endpointCache) save() {
 	if c == nil || c.path == "" {
 		return
 	}
+	c.saveMutex.Lock()
+	defer c.saveMutex.Unlock()
 	c.mutex.Lock()
 	data, err := json.Marshal(endpointCacheFile{Version: endpointCacheVersion, Entries: c.entries, Colos: c.colos})
 	c.mutex.Unlock()

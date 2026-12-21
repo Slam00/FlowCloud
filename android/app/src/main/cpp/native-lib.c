@@ -22,11 +22,14 @@ typedef void (*flow_router_free_fn)(char *);
 typedef void (*flow_router_set_network_fn)(long long);
 
 static void *flow_router_library = NULL;
+static pthread_once_t flow_router_once = PTHREAD_ONCE_INIT;
+
+static void init_flow_router_library(void) {
+    flow_router_library = dlopen("libflowrouter.so", RTLD_NOW | RTLD_LOCAL);
+}
 
 static void *flow_router_symbol(const char *name) {
-    if (!flow_router_library) {
-        flow_router_library = dlopen("libflowrouter.so", RTLD_NOW | RTLD_LOCAL);
-    }
+    pthread_once(&flow_router_once, init_flow_router_library);
     if (!flow_router_library) {
         return NULL;
     }
@@ -47,26 +50,36 @@ Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniStart(
     if (!start) {
         return -100;
     }
-    const char *listen_value = (*env)->GetStringUTFChars(env, listen_address, 0);
-    const char *byedpi_value = (*env)->GetStringUTFChars(env, byedpi_address, 0);
-    const char *dns_relay_value = (*env)->GetStringUTFChars(env, dns_relay_address, 0);
-    const char *warp_rules_value = (*env)->GetStringUTFChars(env, warp_rules, 0);
-    const char *byedpi_rules_value = (*env)->GetStringUTFChars(env, byedpi_rules, 0);
-    const char *config_value = (*env)->GetStringUTFChars(env, warp_config, 0);
-    int result = start(
-            (char *) listen_value,
-            (char *) byedpi_value,
-            (char *) dns_relay_value,
-            (char *) warp_rules_value,
-            (char *) byedpi_rules_value,
-            (char *) config_value
-    );
-    (*env)->ReleaseStringUTFChars(env, listen_address, listen_value);
-    (*env)->ReleaseStringUTFChars(env, byedpi_address, byedpi_value);
-    (*env)->ReleaseStringUTFChars(env, dns_relay_address, dns_relay_value);
-    (*env)->ReleaseStringUTFChars(env, warp_rules, warp_rules_value);
-    (*env)->ReleaseStringUTFChars(env, byedpi_rules, byedpi_rules_value);
-    (*env)->ReleaseStringUTFChars(env, warp_config, config_value);
+    if (!listen_address || !byedpi_address || !dns_relay_address ||
+        !warp_rules || !byedpi_rules || !warp_config) {
+        return -101;
+    }
+    const char *listen_value = (*env)->GetStringUTFChars(env, listen_address, NULL);
+    const char *byedpi_value = listen_value ? (*env)->GetStringUTFChars(env, byedpi_address, NULL) : NULL;
+    const char *dns_relay_value = byedpi_value ? (*env)->GetStringUTFChars(env, dns_relay_address, NULL) : NULL;
+    const char *warp_rules_value = dns_relay_value ? (*env)->GetStringUTFChars(env, warp_rules, NULL) : NULL;
+    const char *byedpi_rules_value = warp_rules_value ? (*env)->GetStringUTFChars(env, byedpi_rules, NULL) : NULL;
+    const char *config_value = byedpi_rules_value ? (*env)->GetStringUTFChars(env, warp_config, NULL) : NULL;
+
+    int result = -102;
+    if (listen_value && byedpi_value && dns_relay_value &&
+        warp_rules_value && byedpi_rules_value && config_value) {
+        result = start(
+                (char *) listen_value,
+                (char *) byedpi_value,
+                (char *) dns_relay_value,
+                (char *) warp_rules_value,
+                (char *) byedpi_rules_value,
+                (char *) config_value
+        );
+    }
+
+    if (config_value) (*env)->ReleaseStringUTFChars(env, warp_config, config_value);
+    if (byedpi_rules_value) (*env)->ReleaseStringUTFChars(env, byedpi_rules, byedpi_rules_value);
+    if (warp_rules_value) (*env)->ReleaseStringUTFChars(env, warp_rules, warp_rules_value);
+    if (dns_relay_value) (*env)->ReleaseStringUTFChars(env, dns_relay_address, dns_relay_value);
+    if (byedpi_value) (*env)->ReleaseStringUTFChars(env, byedpi_address, byedpi_value);
+    if (listen_value) (*env)->ReleaseStringUTFChars(env, listen_address, listen_value);
     return result;
 }
 

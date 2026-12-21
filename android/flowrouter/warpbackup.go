@@ -47,7 +47,7 @@ func openWarpPair(ctx context.Context, config warpConfig, candidate warpCandidat
 	var tunnel *warpTunnel
 	var err error
 	if candidate.transport.isMasque() {
-		tunnel, err = openMasque(ctx, config.Masque, candidate.endpoint, candidate.transport, resolver)
+		tunnel, err = openMasque(ctx, config.Masque, candidate.endpoint, candidate.transport, resolver, nil)
 	} else {
 		tunnel, err = openWarp(config, candidate.endpoint, candidate.profile, resolver)
 	}
@@ -122,6 +122,17 @@ func (r *flowRouter) switchWarpBackup(dead *warpTunnel, reason string) bool {
 	}
 	tunnel.endpoint = used.candidate.endpoint
 	tunnel.transport = transportLabel(used.candidate)
+	if tunnel.setFatalHook != nil {
+		tunnel.setFatalHook(r.requestWarpCheck)
+	}
+	if r.options.MasqueL4 && used.candidate.transport == transportMasqueH3 && config.Masque.available() {
+		l4Ctx, cancelL4 := context.WithTimeout(r.context, 3*time.Second)
+		if l4Client, l4Err := openMasqueL4(l4Ctx, config.Masque, used.candidate.endpoint, tunnel.masqueStats); l4Err == nil {
+			tunnel.attachL4(l4Client)
+			tunnel.transport = "MASQUE H3+L4"
+		}
+		cancelL4()
+	}
 	tunnel.candidate = used.candidate
 	tunnel.colo = used.colo
 	tunnel.ideal = used.perfect()
@@ -177,10 +188,18 @@ func (r *flowRouter) checkWarpBackups(parent context.Context, current *warpTunne
 		return
 	}
 	probing := *config.Probe
-	probing.Masque = config.Masque
+	if current.candidate.transport.isMasque() {
+		// Single MASQUE credential: never probe MASQUE backups while MASQUE is live.
+		probing.Masque = nil
+	} else {
+		probing.Masque = config.Masque
+	}
 
 	var dead []string
 	for _, backup := range backups {
+		if backup.candidate.transport.isMasque() && !probing.Masque.available() {
+			continue
+		}
 		ctx, cancel := context.WithTimeout(parent, warpBackupCheckTime+2*time.Second)
 		tunnel, err := r.openWarpPair(ctx, probing, backup.candidate, probeTarget, warpBackupCheckTime)
 		cancel()
@@ -214,7 +233,7 @@ func (r *flowRouter) checkWarpBackups(parent context.Context, current *warpTunne
 		return
 	}
 	ctx, cancel := context.WithTimeout(parent, warpBackupRefillTime)
-	evaluated, err := selectWarpEvaluations(ctx, config, probeTarget, r.resolveWarpHost, r.warpSelection(), current.endpoint)
+	evaluated, err := selectWarpEvaluations(ctx, config, probeTarget, r.resolveWarpHost, r.warpSelection(), current.candidate)
 	cancel()
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {

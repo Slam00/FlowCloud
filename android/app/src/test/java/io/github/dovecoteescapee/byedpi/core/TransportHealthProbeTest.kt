@@ -27,6 +27,17 @@ class TransportHealthProbeTest {
         val otherId = response.copyOf().apply { this[1] = 0x35 }
         assertFalse(TransportHealthProbe.isDnsResponseTo(query, otherId, otherId.size))
         assertFalse(TransportHealthProbe.isDnsResponseTo(query, response, 8))
+        val servfail = response.copyOf().apply { this[3] = 0x02 }
+        assertFalse(TransportHealthProbe.isDnsResponseTo(query, servfail, servfail.size))
+    }
+
+    @Test
+    fun rejectsBlockpageHttpStatuses() {
+        assertTrue(TransportHealthProbe.isHealthyHttpStatus("HTTP/1.1 204 No Content"))
+        assertTrue(TransportHealthProbe.isHealthyHttpStatus("HTTP/1.1 301 Moved Permanently"))
+        assertFalse(TransportHealthProbe.isHealthyHttpStatus("HTTP/1.1 403 Forbidden"))
+        assertFalse(TransportHealthProbe.isHealthyHttpStatus("HTTP/1.1 451 Unavailable For Legal Reasons"))
+        assertFalse(TransportHealthProbe.isHealthyHttpStatus("HTTP/1.1 502 Bad Gateway"))
     }
 
     @Test

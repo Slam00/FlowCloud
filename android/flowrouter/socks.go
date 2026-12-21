@@ -137,8 +137,20 @@ func dialSocks(ctx context.Context, upstream string, target socksTarget) (net.Co
 	if err != nil {
 		return nil, err
 	}
-	closeOnError := func(err error) (net.Conn, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = connection.SetDeadline(deadline)
+	} else {
+		_ = connection.SetDeadline(time.Now().Add(10 * time.Second))
+	}
+	stopCancel := context.AfterFunc(ctx, func() {
 		_ = connection.Close()
+	})
+	closeOnError := func(err error) (net.Conn, error) {
+		stopCancel()
+		_ = connection.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if _, err = connection.Write([]byte{socksVersion5, 1, 0}); err != nil {
@@ -166,6 +178,11 @@ func dialSocks(ctx context.Context, upstream string, target socksTarget) (net.Co
 	if _, err = readSocksTarget(connection); err != nil {
 		return closeOnError(err)
 	}
+	if !stopCancel() {
+		_ = connection.Close()
+		return nil, ctx.Err()
+	}
+	_ = connection.SetDeadline(time.Time{})
 	return connection, nil
 }
 
@@ -253,10 +270,58 @@ func readInitialPayload(connection net.Conn) []byte {
 }
 
 func looksCompleteInitial(data []byte) bool {
-	if len(data) >= 5 && data[0] == 0x16 {
+	if len(data) == 0 {
+		return false
+	}
+	if data[0] == 0x16 {
+		if len(data) < 5 {
+			return false
+		}
 		return len(data) >= 5+int(binary.BigEndian.Uint16(data[3:5]))
 	}
-	return len(data) >= 8192
+	if !couldBeHTTPPrefix(data) {
+		// Non-TLS, non-HTTP client-speaks-first protocols (SSH, games, binary)
+		// must not stall for 1.2s waiting for a Host header that will never come.
+		return true
+	}
+	return len(data) >= 8192 || hasCRLFCRLF(data)
+}
+
+func couldBeHTTPPrefix(data []byte) bool {
+	methods := [][]byte{
+		[]byte("GET "), []byte("POST "), []byte("HEAD "), []byte("PUT "),
+		[]byte("DELETE "), []byte("OPTIONS "), []byte("PATCH "), []byte("CONNECT "),
+	}
+	for _, method := range methods {
+		n := len(data)
+		if n > len(method) {
+			n = len(method)
+		}
+		match := true
+		for i := 0; i < n; i++ {
+			b := data[i]
+			if b >= 'a' && b <= 'z' {
+				b -= 'a' - 'A'
+			}
+			if b != method[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCRLFCRLF(data []byte) bool {
+	for i := 0; i+3 < len(data); i++ {
+		if data[i] == '\r' && data[i+1] == '\n' && data[i+2] == '\r' && data[i+3] == '\n' {
+			return true
+		}
+	}
+	return false
 }
 
 type udpFrame struct {
@@ -305,6 +370,7 @@ func openUpstreamUDP(upstream string) (*upstreamUDP, error) {
 	if err != nil {
 		return nil, err
 	}
+	_ = connection.SetDeadline(time.Now().Add(10 * time.Second))
 	fail := func(err error) (*upstreamUDP, error) {
 		_ = connection.Close()
 		return nil, err
@@ -333,6 +399,7 @@ func openUpstreamUDP(upstream string) (*upstreamUDP, error) {
 	if err != nil {
 		return fail(err)
 	}
+	_ = connection.SetDeadline(time.Time{})
 	address, err := net.ResolveUDPAddr("udp", target.address())
 	if err != nil {
 		return fail(err)

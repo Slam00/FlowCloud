@@ -95,7 +95,7 @@ type warpEvaluation struct {
 }
 
 func (e warpEvaluation) perfect() bool {
-	return e.err == nil && e.sitesOK == e.sites && !warpAvoided(e.colo)
+	return e.err == nil && e.sites > 0 && e.sitesOK == e.sites && !warpAvoided(e.colo)
 }
 
 // better ranks by sites opened, then by an exit outside the avoided
@@ -132,7 +132,7 @@ func openWorkingWarp(
 	selection warpSelection,
 ) (*warpTunnel, error) {
 	started := time.Now()
-	evaluated, err := selectWarpEvaluations(ctx, config, probeTarget, resolver, selection, "")
+	evaluated, err := selectWarpEvaluations(ctx, config, probeTarget, resolver, selection, warpCandidate{})
 	if err != nil {
 		return nil, err
 	}
@@ -151,12 +151,18 @@ func selectWarpEvaluations(
 	probeTarget string,
 	resolver func(context.Context, string) ([]netip.Addr, error),
 	selection warpSelection,
-	exclude string,
+	exclude warpCandidate,
 ) ([]warpEvaluation, error) {
 	probing := config
 	if config.Probe != nil {
 		probing = *config.Probe
 		probing.Masque = config.Masque
+	}
+	// There is only one MASQUE credential: never probe MASQUE candidates while
+	// the live tunnel is already using MASQUE, or test handshakes can hijack the
+	// live Cloudflare session.
+	if exclude.transport.isMasque() {
+		probing.Masque = nil
 	}
 	budgetEnd := time.Now().Add(25 * time.Second)
 	if deadline, ok := ctx.Deadline(); ok {
@@ -184,7 +190,7 @@ func selectWarpEvaluations(
 	}
 	done := func() bool {
 		for _, evaluation := range evaluated {
-			if evaluation.perfect() {
+			if evaluation.perfect() && sites.telegram != "" {
 				return true
 			}
 		}
@@ -193,15 +199,21 @@ func selectWarpEvaluations(
 
 	// 1. Fast path.
 	tried := map[string]bool{}
-	if exclude != "" {
-		tried[exclude+"|"+transportAWG.String()] = true
+	if exclude.endpoint != "" {
+		tried[exclude.endpoint+"|"+exclude.transport.String()] = true
 	}
 	fast := 0
 	for _, entry := range cache.snapshot() {
 		if fast == warpFastPathTries || !enoughFor(warpSiteStageCost) {
 			break
 		}
-		if entry.Network != network || !entry.Sites || warpAvoided(entry.Colo) || entry.Endpoint == exclude {
+		if entry.Network != network || !entry.Sites || warpAvoided(entry.Colo) {
+			continue
+		}
+		if exclude.endpoint != "" && entry.Endpoint == exclude.endpoint && entry.Transport == exclude.transport {
+			continue
+		}
+		if entry.Transport.isMasque() && !probing.Masque.available() {
 			continue
 		}
 		fast++
@@ -320,7 +332,7 @@ func applyWarpWinner(
 		var tunnel *warpTunnel
 		var err error
 		if candidate.transport.isMasque() {
-			tunnel, err = openMasque(ctx, config.Masque, candidate.endpoint, candidate.transport, resolver)
+			tunnel, err = openMasque(ctx, config.Masque, candidate.endpoint, candidate.transport, resolver, selection.onFatal)
 		} else {
 			tunnel, err = openWarp(config, candidate.endpoint, candidate.profile, resolver)
 		}
@@ -340,13 +352,24 @@ func applyWarpWinner(
 		}
 		tunnel.endpoint = candidate.endpoint
 		tunnel.transport = transportLabel(candidate)
+		if selection.masqueL4 && candidate.transport == transportMasqueH3 && config.Masque.available() {
+			l4Ctx, cancelL4 := context.WithTimeout(ctx, 3*time.Second)
+			if l4Client, l4Err := openMasqueL4(l4Ctx, config.Masque, candidate.endpoint, tunnel.masqueStats); l4Err == nil {
+				tunnel.attachL4(l4Client)
+				tunnel.transport = "MASQUE H3+L4"
+				flowRouterLogf("WARP MASQUE L4 enabled on %s", candidate.endpoint)
+			} else {
+				flowRouterLogf("WARP MASQUE L4 unavailable on %s (keeping CONNECT-IP): %v", candidate.endpoint, l4Err)
+			}
+			cancelL4()
+		}
 		tunnel.candidate = candidate
 		tunnel.colo = evaluation.colo
-		tunnel.ideal = evaluation.perfect()
+		tunnel.ideal = evaluation.perfect() && evaluation.sites >= 2
 		tunnel.openedAt = time.Now()
 		tunnel.backups = firstBackups(sorted[index+1:])
 		selection.cache.rememberEvaluated(selection.networkKey, candidate, evaluation.latency, evaluation.colo,
-			evaluation.sites > 0 && evaluation.sitesOK == evaluation.sites)
+			evaluation.sites >= 2 && evaluation.sitesOK == evaluation.sites)
 		backup := ""
 		if index > 0 {
 			backup = fmt.Sprintf(", backup %d", index)
@@ -391,7 +414,7 @@ func evaluateWarp(
 	var tunnel *warpTunnel
 	var err error
 	if candidate.transport.isMasque() {
-		tunnel, err = openMasque(evaluateContext, probing.Masque, candidate.endpoint, candidate.transport, resolver)
+		tunnel, err = openMasque(evaluateContext, probing.Masque, candidate.endpoint, candidate.transport, resolver, nil)
 	} else {
 		tunnel, err = openWarp(probing, candidate.endpoint, candidate.profile, resolver)
 	}
@@ -433,6 +456,10 @@ func warpTraceColo(ctx context.Context, tunnel *warpTunnel) string {
 		return ""
 	}
 	defer connection.Close()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = connection.Close()
+	})
+	defer stopCancel()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
 	}
@@ -448,21 +475,24 @@ func warpTraceColo(ctx context.Context, tunnel *warpTunnel) string {
 	return ""
 }
 
-// httpsCheck opens host through the tunnel at address and waits for an HTTP
-// status line; any status counts, a stalled or reset connection does not.
+// httpsCheck opens host through the tunnel at address and waits for a valid
+// TLS handshake and 2xx/3xx HTTP status line.
 func httpsCheck(ctx context.Context, tunnel *warpTunnel, address, host, path string) error {
 	connection, err := tunnel.dialRaw(ctx, "tcp", address)
 	if err != nil {
 		return err
 	}
 	defer connection.Close()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = connection.Close()
+	})
+	defer stopCancel()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
 	}
 	secure := tls.Client(connection, &tls.Config{
-		ServerName:         host,
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true, // Connectivity probe; the response is not trusted or consumed.
+		ServerName: host,
+		MinVersion: tls.VersionTLS12,
 	})
 	if err = secure.HandshakeContext(ctx); err != nil {
 		return err
@@ -474,7 +504,7 @@ func httpsCheck(ctx context.Context, tunnel *warpTunnel, address, host, path str
 	if err != nil {
 		return err
 	}
-	if !strings.HasPrefix(status, "HTTP/") {
+	if !isExpectedHTTPStatus(status) {
 		return fmt.Errorf("invalid status %q", strings.TrimSpace(status))
 	}
 	return nil
@@ -548,7 +578,7 @@ func warpPingRound(
 		var tunnel *warpTunnel
 		var err error
 		if candidate.transport.isMasque() {
-			tunnel, err = openMasque(attemptContext, probing.Masque, candidate.endpoint, candidate.transport, resolver)
+			tunnel, err = openMasque(attemptContext, probing.Masque, candidate.endpoint, candidate.transport, resolver, nil)
 		} else {
 			tunnel, err = openWarp(probing, candidate.endpoint, candidate.profile, resolver)
 		}

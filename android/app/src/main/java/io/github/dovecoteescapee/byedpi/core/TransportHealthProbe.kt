@@ -15,11 +15,11 @@ import kotlin.random.Random
 object TransportHealthProbe {
     data class HttpTarget(val host: String, val path: String)
 
-    /** Any one of these answering proves the path works; several avoid false alarms when one is blocked. */
+    /** Any one of these answering with 2xx/3xx proves the path works. */
     val defaultHttpTargets = listOf(
-        HttpTarget("ya.ru", "/"),
         HttpTarget("connectivitycheck.gstatic.com", "/generate_204"),
         HttpTarget("www.cloudflare.com", "/cdn-cgi/trace"),
+        HttpTarget("ya.ru", "/"),
     )
 
     /** Sends an A query for [name] to the local DNS relay ("127.0.0.1:port"). */
@@ -62,10 +62,28 @@ object TransportHealthProbe {
                         "User-Agent: FlowCloud-health\r\nConnection: close\r\n\r\n").toByteArray(),
                 )
                 output.flush()
-                val head = ByteArray(5).also { input.readFully(it) }
-                String(head, Charsets.US_ASCII) == "HTTP/"
+                val statusLine = readStatusLine(input)
+                isHealthyHttpStatus(statusLine)
             }
         }.getOrDefault(false)
+
+    internal fun isHealthyHttpStatus(statusLine: String): Boolean {
+        if (!statusLine.startsWith("HTTP/")) return false
+        val parts = statusLine.trim().split(Regex("\\s+"))
+        val code = parts.getOrNull(1)?.toIntOrNull() ?: return false
+        // Accept 2xx and 3xx; reject 403/451/5xx (DPI blockpages or dead proxies).
+        return code in 200..399
+    }
+
+    private fun readStatusLine(input: DataInputStream): String {
+        val out = StringBuilder(32)
+        while (out.length < 128) {
+            val b = input.read()
+            if (b < 0 || b == '\n'.code) break
+            if (b != '\r'.code) out.append(b.toChar())
+        }
+        return out.toString()
+    }
 
     internal fun socksConnectRequest(host: String, port: Int): ByteArray {
         val name = host.toByteArray(Charsets.US_ASCII)
@@ -111,9 +129,10 @@ object TransportHealthProbe {
         ) + labels.toByteArray() + byteArrayOf(0x00, 0x00, 0x01, 0x00, 0x01)
     }
 
-    internal fun isDnsResponseTo(query: ByteArray, response: ByteArray, length: Int): Boolean =
-        length >= 12 &&
-            response[0] == query[0] &&
-            response[1] == query[1] &&
-            (response[2].toInt() and 0x80) != 0
+    internal fun isDnsResponseTo(query: ByteArray, response: ByteArray, length: Int): Boolean {
+        if (length < 12 || response[0] != query[0] || response[1] != query[1]) return false
+        if ((response[2].toInt() and 0x80) == 0) return false
+        val rcode = response[3].toInt() and 0x0F
+        return rcode == 0 || rcode == 3
+    }
 }

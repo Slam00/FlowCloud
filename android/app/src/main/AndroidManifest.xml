@@ -12,7 +12,7 @@
     <uses-feature android:name="android.software.leanback"
         android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen"
-        android:required="false" />    
+        android:required="false" />
 
     <queries>
         <intent>
@@ -23,6 +23,9 @@
 
     <application
         android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:usesCleartextTraffic="false"
         android:icon="@drawable/app_icon"
         android:banner="@drawable/app_icon"
         android:logo="@drawable/app_icon"
@@ -47,7 +50,7 @@
             android:name=".activities.SettingsActivity"
             android:label="@string/title_settings"
             android:theme="@style/Theme.ByeDPI.Settings"
-            android:exported="true"/>
+            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -68,7 +71,7 @@
             </intent-filter>
             <meta-data
                 android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
-                android:value="false" />
+                android:value="true" />
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="vpn" />

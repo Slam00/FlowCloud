@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -63,23 +64,30 @@ func (r *flowRouter) defaultPingWarp(ctx context.Context, tunnel *warpTunnel) er
 	return err
 }
 
+const warpProbeTargetTTL = 30 * time.Minute
+
 // defaultOpenWarpRoute runs a full selection round.
 func (r *flowRouter) defaultOpenWarpRoute(ctx context.Context) (*warpTunnel, error) {
 	// Testing runs with the identity a draining tunnel still uses.
 	r.closeDrainingWarp()
 	r.warpMutex.Lock()
 	probeTarget := r.warpProbeTarget
+	probeAge := time.Since(r.warpProbeResolvedAt)
 	config := r.activeWarpConfigLocked()
 	r.warpMutex.Unlock()
-	if probeTarget == "" {
+	if probeTarget == "" || probeAge > warpProbeTargetTTL {
 		addresses, err := r.resolveWarpHost(ctx, "www.youtube.com")
 		if err != nil {
-			return nil, err
+			if probeTarget == "" {
+				return nil, err
+			}
+		} else {
+			probeTarget = net.JoinHostPort(addresses[0].String(), "443")
+			r.warpMutex.Lock()
+			r.warpProbeTarget = probeTarget
+			r.warpProbeResolvedAt = time.Now()
+			r.warpMutex.Unlock()
 		}
-		probeTarget = net.JoinHostPort(addresses[0].String(), "443")
-		r.warpMutex.Lock()
-		r.warpProbeTarget = probeTarget
-		r.warpMutex.Unlock()
 	}
 	return openWorkingWarp(ctx, config, probeTarget, r.resolveWarpHost, r.warpSelection())
 }
@@ -152,10 +160,21 @@ func (r *flowRouter) requestWarpCheck() {
 	}
 }
 
+// isNonTunnelDialError identifies errors caused by the remote destination or
+// local DNS/address family rather than a broken WARP tunnel.
+func isNonTunnelDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.Canceled) ||
+		errors.Is(err, errWarpIPv6Unsupported) ||
+		errors.Is(err, errWarpResolveFailed) ||
+		errors.Is(err, syscall.ECONNREFUSED)
+}
+
 // noteWarpDial records the outcome of a dial through the selected tunnel.
 func (r *flowRouter) noteWarpDial(tunnel *warpTunnel, err error) {
-	if err != nil && errors.Is(err, context.Canceled) {
-		// The caller gave up (another route won); says nothing about WARP.
+	if isNonTunnelDialError(err) {
 		return
 	}
 	r.warpMutex.Lock()
@@ -351,7 +370,7 @@ func (r *flowRouter) upgradeWarp(parent context.Context, current *warpTunnel) {
 			r.upgradeFound(found)
 		}
 	}()
-	evaluated, err := selectWarpEvaluations(ctx, config, probeTarget, r.resolveWarpHost, r.warpSelection(), current.endpoint)
+	evaluated, err := selectWarpEvaluations(ctx, config, probeTarget, r.resolveWarpHost, r.warpSelection(), current.candidate)
 	if err != nil {
 		flowRouterLogf("WARP upgrade: no better pair than %s: %v", current.endpoint, err)
 		return
@@ -427,10 +446,13 @@ func (r *flowRouter) adoptWarpUpgrade(current, tunnel *warpTunnel, passed []warp
 	return true
 }
 
-// stallDetector watches a tunnel's byte counters.
+// stallDetector watches a tunnel's byte counters with a 5s scheduling-gap
+// resume grace (adopted from usque-app) so Android Doze sleep pauses never
+// trigger false stalls on wake.
 type stallDetector struct {
 	tunnel  *warpTunnel
 	samples []trafficSample
+	lastAt  time.Time
 }
 
 type trafficSample struct {
@@ -441,6 +463,7 @@ type trafficSample struct {
 func (d *stallDetector) reset() {
 	d.tunnel = nil
 	d.samples = d.samples[:0]
+	d.lastAt = time.Time{}
 }
 
 // add records a sample and reports a suspected stall.
@@ -449,6 +472,11 @@ func (d *stallDetector) add(tunnel *warpTunnel, at time.Time, rx, tx, sent uint6
 		d.reset()
 		d.tunnel = tunnel
 	}
+	if !d.lastAt.IsZero() && at.Sub(d.lastAt) > dozeSchedulingGap && at.Sub(d.lastAt) > window {
+		// Device likely slept in Doze between ticks: discard pre-sleep baseline.
+		d.samples = d.samples[:0]
+	}
+	d.lastAt = at
 	d.samples = append(d.samples, trafficSample{at, rx, tx, sent})
 	for len(d.samples) > 1 && at.Sub(d.samples[1].at) >= window {
 		d.samples = d.samples[1:]
@@ -473,12 +501,15 @@ func (r *flowRouter) recoverWarp(tunnel *warpTunnel, reason string) {
 		flowRouterLogf("WARP %s: %s again within %s of a reconnect; trying a backup", tunnel.endpoint, reason, warpRecentCut)
 	}
 	if !backupFirst && tunnel.device != nil && r.context.Err() == nil {
+		// Capture only connections from the cut flow before reconnecting, so
+		// healthy connections dialed during the ping window are not killed.
+		staleConns := tunnel.conns.snapshot()
 		if err := tunnel.reconnect(); err == nil {
 			ctx, cancel := context.WithTimeout(r.context, 6*time.Second)
 			_, pingErr := tunnel.ping(ctx, 4)
 			cancel()
 			if pingErr == nil {
-				closed := tunnel.conns.closeAll()
+				closed := tunnel.conns.closeSnapshot(staleConns)
 				r.warpMutex.Lock()
 				current := r.warp == tunnel
 				if current {

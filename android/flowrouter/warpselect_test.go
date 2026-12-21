@@ -22,6 +22,25 @@ func TestWarpEvaluationRanking(t *testing.T) {
 	if best := bestEvaluation([]warpEvaluation{stockholmHalf, moscow, stockholm}); best.colo != "ARN" || best.sitesOK != 2 {
 		t.Fatalf("best = %+v", best)
 	}
+	untested := warpEvaluation{colo: "", sitesOK: 0, sites: 0}
+	if untested.perfect() {
+		t.Fatal("an untested pair (sites=0) must never be considered perfect")
+	}
+}
+
+func TestStallDetectorDozeGrace(t *testing.T) {
+	var detector stallDetector
+	tunnel := &warpTunnel{}
+	start := time.Unix(2000, 0)
+	detector.add(tunnel, start, 500, 1000, 10, 4*time.Second)
+	// Simulating Android Doze: 15s pause between ticks must reset baseline.
+	if detector.add(tunnel, start.Add(15*time.Second), 500, 1800, 16, 4*time.Second) {
+		t.Fatal("waking from a Doze scheduling gap must not trigger a false stall")
+	}
+	// Normal 4s stall after wake still triggers.
+	if !detector.add(tunnel, start.Add(19*time.Second), 500, 2600, 22, 4*time.Second) {
+		t.Fatal("real stall after Doze grace should trigger")
+	}
 }
 
 func TestStallDetector(t *testing.T) {
@@ -118,8 +137,19 @@ func TestStallWatchedConn(t *testing.T) {
 		t.Fatal("a pending request with the server silent for 8 s is a stall")
 	}
 	watched.lastDown.Store(base.Add(8 * time.Second).UnixNano())
+	watched.pendingSince.Store(0)
 	if watched.stalled(base.Add(9*time.Second), videoStallSilence) {
 		t.Fatal("new data ends the stall")
+	}
+	// Paused for 20s on an idle keep-alive connection, then resumes with a request:
+	// silence must be measured from the new request, not from lastDown.
+	watched.lastUp.Store(base.Add(28 * time.Second).UnixNano())
+	watched.pendingSince.Store(base.Add(28 * time.Second).UnixNano())
+	if watched.stalled(base.Add(29*time.Second), videoStallSilence) {
+		t.Fatal("resuming after a long pause must not immediately stall")
+	}
+	if !watched.stalled(base.Add(36*time.Second), videoStallSilence) {
+		t.Fatal("silence for 8s after resuming should stall")
 	}
 }
 
@@ -148,12 +178,17 @@ func TestQuicStallTracker(t *testing.T) {
 		t.Fatal("a stall is reported once")
 	}
 	tracker.down(target)
+	// Pausing for 10s then sending a quick burst must NOT immediately flag a stall.
 	now = now.Add(10 * time.Second)
-	for index := 0; index < quicStallPackets-1; index++ {
-		tracker.up(target)
+	for index := 0; index < quicStallPackets; index++ {
+		if tracker.up(target) {
+			t.Fatal("sending a burst right after an idle pause must not be treated as a stall")
+		}
 	}
+	// Continuing to send with no reply for quicStallSilence DOES report a stall.
+	now = now.Add(quicStallSilence)
 	if !tracker.up(target) {
-		t.Fatal("after new data a later silence is reported again")
+		t.Fatal("after new data a later sustained silence is reported again")
 	}
 }
 

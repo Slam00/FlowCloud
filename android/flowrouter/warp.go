@@ -52,8 +52,8 @@ func parseWarpConfig(value string) (warpConfig, error) {
 	if config.Endpoint == "" {
 		return config, errors.New("WARP endpoint is missing")
 	}
-	if config.AddressV4 == "" && config.AddressV6 == "" {
-		return config, errors.New("WARP interface address is missing")
+	if strings.TrimSpace(config.AddressV4) == "" {
+		return config, errors.New("WARP IPv4 interface address is missing")
 	}
 	if config.PersistentKA <= 0 {
 		config.PersistentKA = 25
@@ -88,7 +88,7 @@ func (config warpConfig) available() bool {
 	return strings.TrimSpace(config.PrivateKey) != "" &&
 		strings.TrimSpace(config.PublicKey) != "" &&
 		strings.TrimSpace(config.Endpoint) != "" &&
-		(strings.TrimSpace(config.AddressV4) != "" || strings.TrimSpace(config.AddressV6) != "")
+		strings.TrimSpace(config.AddressV4) != ""
 }
 
 func decodeKey(value string) ([]byte, error) {
@@ -118,15 +118,29 @@ type warpTunnel struct {
 	ideal    bool
 	openedAt time.Time
 	// AmneziaWG tunnels keep their device, counting bind and peer for the
-	// stall detector and reconnect; MASQUE tunnels leave them nil.
-	device    *device.Device
-	bind      *countingBind
-	peerHex   string
-	keepalive int
-	conns     trackedConns
+	// stall detector and reconnect; MASQUE tunnels keep masqueStats and optional L4.
+	device        *device.Device
+	bind          *countingBind
+	masqueStats   *masqueTrafficStats
+	l4            *masqueL4Client
+	setFatalHook  func(func())
+	attachL4Close func(*masqueL4Client)
+	peerHex       string
+	keepalive     int
+	conns         trackedConns
 	// backups are the other pairs of the round that picked this one, best
 	// first (warpbackup.go).
 	backups []warpEvaluation
+}
+
+func (t *warpTunnel) attachL4(client *masqueL4Client) {
+	if t == nil || client == nil {
+		return
+	}
+	t.l4 = client
+	if t.attachL4Close != nil {
+		t.attachL4Close(client)
+	}
 }
 
 // transportLabel is the user-facing protocol name of a candidate.
@@ -206,7 +220,18 @@ func (t *warpTunnel) dialNetworkContext(ctx context.Context, network, target str
 // dialRaw dials without tracking (probes and pings).
 func (t *warpTunnel) dialRaw(ctx context.Context, network, target string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(target)
-	if err != nil || net.ParseIP(host) != nil {
+	if err != nil {
+		return t.net.DialContext(ctx, network, target)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.To4() == nil {
+			return nil, fmt.Errorf("%w: %s", errWarpIPv6Unsupported, target)
+		}
+		if network == "tcp" && t.l4 != nil && t.l4.alive() {
+			if conn, l4Err := t.l4.dialTCP(ctx, target); l4Err == nil {
+				return conn, nil
+			}
+		}
 		return t.net.DialContext(ctx, network, target)
 	}
 
@@ -222,14 +247,20 @@ func (t *warpTunnel) dialRaw(ctx context.Context, network, target string) (net.C
 		addresses, resolveErr = net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
 	}
 	if resolveErr != nil {
-		return nil, fmt.Errorf("resolve %s on underlying network: %w", host, resolveErr)
+		return nil, fmt.Errorf("%w: resolve %s on underlying network: %w", errWarpResolveFailed, host, resolveErr)
 	}
 	if len(addresses) == 0 {
-		return nil, fmt.Errorf("resolve %s on underlying network: no IPv4 address", host)
+		return nil, fmt.Errorf("%w: resolve %s on underlying network: no IPv4 address", errWarpResolveFailed, host)
 	}
 	var lastErr error
 	for _, address := range addresses {
-		connection, dialErr := t.net.DialContext(ctx, network, net.JoinHostPort(address.String(), port))
+		dest := net.JoinHostPort(address.String(), port)
+		if network == "tcp" && t.l4 != nil && t.l4.alive() {
+			if conn, l4Err := t.l4.dialTCP(ctx, dest); l4Err == nil {
+				return conn, nil
+			}
+		}
+		connection, dialErr := t.net.DialContext(ctx, network, dest)
 		if dialErr == nil {
 			return connection, nil
 		}
@@ -238,12 +269,19 @@ func (t *warpTunnel) dialRaw(ctx context.Context, network, target string) (net.C
 	return nil, lastErr
 }
 
+var (
+	errWarpIPv6Unsupported = errors.New("WARP tunnel is IPv4-only")
+	errWarpResolveFailed   = errors.New("WARP host resolution failed")
+)
+
 // warpSelection carries what openWorkingWarp needs besides the profile: where
-// to remember winners and which network they were measured on.
+// to remember winners, which network they were measured on, and MASQUE hooks.
 type warpSelection struct {
 	cache      *endpointCache
 	networkKey string
 	rng        *mrand.Rand
+	masqueL4   bool
+	onFatal    func()
 }
 
 func describeCandidate(candidate warpCandidate) string {
@@ -259,13 +297,16 @@ func probeWarpRoute(ctx context.Context, tunnel *warpTunnel, target string) erro
 		return fmt.Errorf("connect YouTube through tunnel: %w", err)
 	}
 	defer connection.Close()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = connection.Close()
+	})
+	defer stopCancel()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
 	}
 	secure := tls.Client(connection, &tls.Config{
-		ServerName:         "www.youtube.com",
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true, // Connectivity probe; the response is not trusted or consumed.
+		ServerName: "www.youtube.com",
+		MinVersion: tls.VersionTLS12,
 	})
 	if err = secure.HandshakeContext(ctx); err != nil {
 		return fmt.Errorf("YouTube TLS probe: %w", err)
@@ -277,10 +318,23 @@ func probeWarpRoute(ctx context.Context, tunnel *warpTunnel, target string) erro
 	if err != nil {
 		return fmt.Errorf("YouTube HTTP probe read: %w", err)
 	}
-	if !strings.HasPrefix(status, "HTTP/") {
+	if !isExpectedHTTPStatus(status) {
 		return fmt.Errorf("YouTube HTTP probe returned invalid status %q", strings.TrimSpace(status))
 	}
 	return nil
+}
+
+// isExpectedHTTPStatus accepts 2xx/3xx HTTP responses and rejects DPI/censorship
+// error pages (e.g. 403/451/5xx) or malformed lines.
+func isExpectedHTTPStatus(statusLine string) bool {
+	if !strings.HasPrefix(statusLine, "HTTP/") {
+		return false
+	}
+	fields := strings.Fields(statusLine)
+	if len(fields) < 2 || len(fields[1]) != 3 {
+		return false
+	}
+	return fields[1][0] == '2' || fields[1][0] == '3'
 }
 
 func openWarp(

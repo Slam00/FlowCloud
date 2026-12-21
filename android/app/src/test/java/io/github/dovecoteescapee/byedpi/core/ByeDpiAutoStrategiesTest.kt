@@ -42,6 +42,14 @@ class ByeDpiAutoStrategiesTest {
         assertArrayEquals(custom, ByeDpiAutoStrategies.augment(custom, null))
         val long = arrayOf("ciadpi", "--auto=torst", "-s", "1")
         assertArrayEquals(long, ByeDpiAutoStrategies.augment(long, null))
+        val attached = arrayOf("ciadpi", "-At,s", "-s", "1")
+        assertArrayEquals(attached, ByeDpiAutoStrategies.augment(attached, null))
+    }
+
+    @Test
+    fun emptyOobCharDoesNotCrash() {
+        val prefs = ByeDpiProxyUIPreferences(oobChar = "")
+        assertEquals('a'.code.toByte(), prefs.oobChar)
     }
 
     @Test

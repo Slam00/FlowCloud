@@ -27,7 +27,13 @@ import "unsafe"
 // native-lib.c does not need to know about router options.
 //
 //export Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniSetOptions
-func Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniSetOptions(env *C.JNIEnv, _ C.jobject, optionsJSON C.jstring) C.jint {
+func Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniSetOptions(env *C.JNIEnv, _ C.jobject, optionsJSON C.jstring) (res C.jint) {
+	defer func() {
+		if r := recover(); r != nil {
+			recordBridgePanic("jniSetOptions", r)
+			res = -99
+		}
+	}()
 	if optionsJSON == 0 {
 		return C.jint(setFlowRouterOptions(""))
 	}
@@ -44,8 +50,16 @@ func Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniSetOptions(env
 // libflowrouter.so like jniSetOptions.
 //
 //export Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniWarpState
-func Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniWarpState(env *C.JNIEnv, _ C.jobject) C.jstring {
-	value := C.CString(flowRouterWarpState())
+func Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniWarpState(env *C.JNIEnv, _ C.jobject) (out C.jstring) {
+	defer func() {
+		if r := recover(); r != nil {
+			recordBridgePanic("jniWarpState", r)
+			fallback := C.CString("unavailable")
+			defer C.free(unsafe.Pointer(fallback))
+			out = C.flow_router_new_utf(env, fallback)
+		}
+	}()
+	value := C.CString(sanitizeJNIUTF8(flowRouterWarpState()))
 	defer C.free(unsafe.Pointer(value))
 	return C.flow_router_new_utf(env, value)
 }
@@ -54,8 +68,16 @@ func Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniWarpState(env 
 // the app calls it off the main thread.
 //
 //export Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniWarpInfo
-func Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniWarpInfo(env *C.JNIEnv, _ C.jobject, measurePing C.jboolean) C.jstring {
-	value := C.CString(flowRouterWarpInfo(measurePing != 0))
+func Java_io_github_dovecoteescapee_byedpi_core_AutoRouteProxy_jniWarpInfo(env *C.JNIEnv, _ C.jobject, measurePing C.jboolean) (out C.jstring) {
+	defer func() {
+		if r := recover(); r != nil {
+			recordBridgePanic("jniWarpInfo", r)
+			fallback := C.CString(`{"state":"unavailable","ping_ms":-1}`)
+			defer C.free(unsafe.Pointer(fallback))
+			out = C.flow_router_new_utf(env, fallback)
+		}
+	}()
+	value := C.CString(sanitizeJNIUTF8(flowRouterWarpInfo(measurePing != 0)))
 	defer C.free(unsafe.Pointer(value))
 	return C.flow_router_new_utf(env, value)
 }

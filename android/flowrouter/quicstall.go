@@ -71,12 +71,18 @@ func (r *flowRouter) markYouTubeViaWarp(host string, route routeKind) {
 	flowRouterLogf("YouTube video stalled over TCP through %s: host=%s; YouTube goes through WARP for %s", route, host, ttl)
 }
 
+// dozeSchedulingGap detects Android Doze / OS sleep pauses between timer ticks
+// (adopted from usque-app's 5s scheduling-gap resume grace) so waking from sleep
+// does not spuriously flag healthy keep-alive connections as stalled.
+const dozeSchedulingGap = 5 * time.Second
+
 // stallWatchedConn records when data last came from the server and when the
-// client last sent, for the video stall watcher.
+// first unanswered client request was sent, for the video stall watcher.
 type stallWatchedConn struct {
 	net.Conn
-	lastDown atomic.Int64
-	lastUp   atomic.Int64
+	lastDown     atomic.Int64
+	lastUp       atomic.Int64
+	pendingSince atomic.Int64
 }
 
 func newStallWatchedConn(connection net.Conn) *stallWatchedConn {
@@ -89,6 +95,7 @@ func (c *stallWatchedConn) Read(buffer []byte) (int, error) {
 	count, err := c.Conn.Read(buffer)
 	if count > 0 {
 		c.lastDown.Store(time.Now().UnixNano())
+		c.pendingSince.Store(0)
 	}
 	return count, err
 }
@@ -96,7 +103,9 @@ func (c *stallWatchedConn) Read(buffer []byte) (int, error) {
 func (c *stallWatchedConn) Write(buffer []byte) (int, error) {
 	count, err := c.Conn.Write(buffer)
 	if count > 0 {
-		c.lastUp.Store(time.Now().UnixNano())
+		now := time.Now().UnixNano()
+		c.lastUp.Store(now)
+		c.pendingSince.CompareAndSwap(0, now)
 	}
 	return count, err
 }
@@ -106,14 +115,22 @@ func (c *stallWatchedConn) CloseWrite() error {
 	if writer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return writer.CloseWrite()
 	}
-	return nil
+	return c.Conn.Close()
 }
 
 // stalled reports a request pending (the client sent after the last server
-// data) with the server silent for at least silence.
+// data) with the server silent for at least silence since that pending request.
 func (c *stallWatchedConn) stalled(now time.Time, silence time.Duration) bool {
 	down, up := c.lastDown.Load(), c.lastUp.Load()
-	return up > down && now.UnixNano()-down >= int64(silence)
+	if up <= down {
+		return false
+	}
+	since := c.pendingSince.Load()
+	if since <= down {
+		// Compatibility when tests set lastUp directly without Write().
+		since = up
+	}
+	return now.UnixNano()-since >= int64(silence)
 }
 
 // watch calls onStall once if the connection stalls; stop ends the watch.
@@ -123,11 +140,21 @@ func (c *stallWatchedConn) watch(silence time.Duration, onStall func()) (stop fu
 	go func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+		lastTick := time.Now()
 		for {
 			select {
 			case <-done:
 				return
 			case now := <-ticker.C:
+				if now.Sub(lastTick) > dozeSchedulingGap {
+					// Device woke from Doze/sleep: grant fresh silence window.
+					if c.pendingSince.Load() > 0 {
+						c.pendingSince.Store(now.UnixNano())
+					}
+					lastTick = now
+					continue
+				}
+				lastTick = now
 				if c.stalled(now, silence) {
 					onStall()
 					return
@@ -150,11 +177,12 @@ const (
 )
 
 type quicFlow struct {
-	received      bool
-	lastDown      time.Time
-	lastUse       time.Time
-	upSinceDown   int
-	stallReported bool
+	received         bool
+	lastDown         time.Time
+	firstUpSinceDown time.Time
+	lastUse          time.Time
+	upSinceDown      int
+	stallReported    bool
 }
 
 // quicStallTracker watches the QUIC flows of one UDP association that go
@@ -182,6 +210,7 @@ func (t *quicStallTracker) down(target string) {
 	}
 	flow.received = true
 	flow.lastDown = now
+	flow.firstUpSinceDown = time.Time{}
 	flow.lastUse = now
 	flow.upSinceDown = 0
 	flow.stallReported = false
@@ -205,9 +234,13 @@ func (t *quicStallTracker) up(target string) bool {
 		flow = &quicFlow{}
 		t.flows[target] = flow
 	}
+	if flow.upSinceDown == 0 {
+		flow.firstUpSinceDown = now
+	}
 	flow.lastUse = now
 	flow.upSinceDown++
-	if !flow.received || flow.stallReported || flow.upSinceDown < quicStallPackets || now.Sub(flow.lastDown) < quicStallSilence {
+	if !flow.received || flow.stallReported || flow.upSinceDown < quicStallPackets ||
+		flow.firstUpSinceDown.IsZero() || now.Sub(flow.firstUpSinceDown) < quicStallSilence {
 		return false
 	}
 	flow.stallReported = true

@@ -37,6 +37,7 @@ class KeystoreProfileCipher(private val alias: String = DEFAULT_ALIAS) {
         private const val TAG_BITS = 128
     }
 
+    @Synchronized
     private fun key(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
         (keyStore.getKey(alias, null) as? SecretKey)?.let { return it }
@@ -48,15 +49,20 @@ class KeystoreProfileCipher(private val alias: String = DEFAULT_ALIAS) {
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                 .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true)
+                .setUserAuthenticationRequired(false)
                 .setKeySize(256)
                 .build(),
         )
         return generator.generateKey()
     }
 
-    fun encrypt(plain: ByteArray): String {
+    fun encrypt(plain: ByteArray, aad: String = ""): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key())
+        if (aad.isNotEmpty()) {
+            cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+        }
         val ciphertext = cipher.doFinal(plain)
         return ProfileEnvelope.format(
             Base64.encodeToString(cipher.iv, Base64.NO_WRAP),
@@ -64,18 +70,39 @@ class KeystoreProfileCipher(private val alias: String = DEFAULT_ALIAS) {
         )
     }
 
-    fun decrypt(envelope: String): ByteArray {
+    fun decrypt(envelope: String, aad: String = ""): ByteArray {
         val (iv, ciphertext) = ProfileEnvelope.parse(envelope)
             ?: throw IllegalArgumentException("Unsupported profile envelope")
+        val ivBytes = Base64.decode(iv, Base64.NO_WRAP)
+        val ctBytes = Base64.decode(ciphertext, Base64.NO_WRAP)
+        try {
+            return decryptRaw(ivBytes, ctBytes, aad)
+        } catch (error: Exception) {
+            // Backward compatibility for envelopes stored before AAD binding was added.
+            if (aad.isNotEmpty()) {
+                return decryptRaw(ivBytes, ctBytes, "")
+            }
+            throw error
+        } finally {
+            ivBytes.fill(0)
+            ctBytes.fill(0)
+        }
+    }
+
+    private fun decryptRaw(ivBytes: ByteArray, ctBytes: ByteArray, aad: String): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(
             Cipher.DECRYPT_MODE,
             key(),
-            GCMParameterSpec(TAG_BITS, Base64.decode(iv, Base64.NO_WRAP)),
+            GCMParameterSpec(TAG_BITS, ivBytes),
         )
-        return cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP))
+        if (aad.isNotEmpty()) {
+            cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+        }
+        return cipher.doFinal(ctBytes)
     }
 
+    @Synchronized
     fun deleteKey() {
         runCatching {
             KeyStore.getInstance(KEYSTORE).apply { load(null) }.deleteEntry(alias)
@@ -96,6 +123,8 @@ class WarpProfileStore(
         private const val TAG = "WarpProfileStore"
         private const val KEY_PROFILE = "profile_v2"
         private const val KEY_PROBE = "probe_v1"
+        private const val AAD_PROFILE = "flowcloud/warp/$KEY_PROFILE"
+        private const val AAD_PROBE = "flowcloud/warp/$KEY_PROBE"
         private val LEGACY_KEYS = listOf(
             "private_key", "peer_public_key", "endpoint", "address_v4", "address_v6",
         )
@@ -104,24 +133,35 @@ class WarpProfileStore(
     fun load(): WarpConfig? {
         preferences.getString(KEY_PROFILE, null)?.let { envelope ->
             return runCatching {
-                WarpConfig.fromStorageJson(String(cipher.decrypt(envelope), Charsets.UTF_8))
+                val plain = cipher.decrypt(envelope, AAD_PROFILE)
+                try {
+                    WarpConfig.fromStorageJson(String(plain, Charsets.UTF_8))
+                } finally {
+                    plain.fill(0)
+                }
             }.onFailure {
-                // The Keystore key is gone (app data restored elsewhere, lock
-                // screen reset on some vendors). The profile cannot be recovered;
-                // drop it so the next start registers a fresh one.
-                Log.w(TAG, "Encrypted WARP profile is unreadable; it will be re-registered", it)
+                // The Keystore key is gone or permanently invalidated (OS update /
+                // lock-screen reset). Delete the broken Keystore alias too so the next
+                // save() generates a healthy key instead of failing forever.
+                Log.w(TAG, "Encrypted WARP profile is unreadable; rotating keystore key and re-registering", it)
                 clear()
+                cipher.deleteKey()
             }.getOrNull()
         }
         return migrateLegacy()
     }
 
     fun save(config: WarpConfig) {
-        val envelope = cipher.encrypt(config.toStorageJson().toByteArray(Charsets.UTF_8))
-        val editor = preferences.edit().putString(KEY_PROFILE, envelope)
-        LEGACY_KEYS.forEach(editor::remove)
-        if (!editor.commit()) {
-            throw IllegalStateException("WARP profile could not be saved")
+        val plain = config.toStorageJson().toByteArray(Charsets.UTF_8)
+        try {
+            val envelope = encryptWithKeyRecovery(plain, AAD_PROFILE)
+            val editor = preferences.edit().putString(KEY_PROFILE, envelope)
+            LEGACY_KEYS.forEach(editor::remove)
+            if (!editor.commit()) {
+                throw IllegalStateException("WARP profile could not be saved")
+            }
+        } finally {
+            plain.fill(0)
         }
     }
 
@@ -133,7 +173,12 @@ class WarpProfileStore(
     fun loadProbe(): WarpConfig? =
         preferences.getString(KEY_PROBE, null)?.let { envelope ->
             runCatching {
-                WarpConfig.fromStorageJson(String(cipher.decrypt(envelope), Charsets.UTF_8))
+                val plain = cipher.decrypt(envelope, AAD_PROBE)
+                try {
+                    WarpConfig.fromStorageJson(String(plain, Charsets.UTF_8))
+                } finally {
+                    plain.fill(0)
+                }
             }.onFailure {
                 Log.w(TAG, "Encrypted WARP probe profile is unreadable; it will be re-registered", it)
                 preferences.edit().remove(KEY_PROBE).commit()
@@ -141,11 +186,25 @@ class WarpProfileStore(
         }
 
     fun saveProbe(config: WarpConfig) {
-        val envelope = cipher.encrypt(config.toStorageJson().toByteArray(Charsets.UTF_8))
-        if (!preferences.edit().putString(KEY_PROBE, envelope).commit()) {
-            throw IllegalStateException("WARP probe profile could not be saved")
+        val plain = config.toStorageJson().toByteArray(Charsets.UTF_8)
+        try {
+            val envelope = encryptWithKeyRecovery(plain, AAD_PROBE)
+            if (!preferences.edit().putString(KEY_PROBE, envelope).commit()) {
+                throw IllegalStateException("WARP probe profile could not be saved")
+            }
+        } finally {
+            plain.fill(0)
         }
     }
+
+    private fun encryptWithKeyRecovery(plain: ByteArray, aad: String): String =
+        try {
+            cipher.encrypt(plain, aad)
+        } catch (firstError: Exception) {
+            Log.w(TAG, "Keystore encryption failed; recreating keystore key", firstError)
+            cipher.deleteKey()
+            cipher.encrypt(plain, aad)
+        }
 
     fun clear() {
         val editor = preferences.edit().remove(KEY_PROFILE).remove(KEY_PROBE)

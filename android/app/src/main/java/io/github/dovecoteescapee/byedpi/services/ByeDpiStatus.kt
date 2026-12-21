@@ -15,4 +15,5 @@ fun setStatus(status: AppStatus, mode: Mode) {
     mutableConnectionStatus.value = status to mode
 }
 
+@Volatile
 var activeTransport: TransportMode? = null

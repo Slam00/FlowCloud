@@ -20,6 +20,12 @@
             android:summary="@string/ipv6_summary"
             android:defaultValue="false" />
 
+        <SwitchPreference
+            android:key="allow_lan"
+            android:title="@string/allow_lan_setting"
+            android:summary="@string/allow_lan_summary"
+            android:defaultValue="false" />
+
     </androidx.preference.PreferenceCategory>
 
     <androidx.preference.PreferenceCategory

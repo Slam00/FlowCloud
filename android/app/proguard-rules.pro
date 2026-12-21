@@ -1,21 +1,44 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Keep JNI classes and native methods called from C/Go (libbyedpi, libhev-socks5-tunnel, libflowrouter)
+-keep class io.github.dovecoteescapee.byedpi.core.TProxyService { *; }
+-keep class io.github.dovecoteescapee.byedpi.core.ByeDpiProxy { *; }
+-keep class io.github.dovecoteescapee.byedpi.core.AutoRouteProxy { *; }
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep fragments referenced by class name in res/xml preferences
+-keep public class io.github.dovecoteescapee.byedpi.fragments.** extends androidx.fragment.app.Fragment {
+    public <init>();
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep third-party preference classes inflated from res/xml
+-keep class com.takisoft.preferencex.** { *; }
+
+# Keep custom views inflated from layout XML
+-keep public class io.github.dovecoteescapee.byedpi.views.** extends android.view.View {
+    public <init>(android.content.Context);
+    public <init>(android.content.Context, android.util.AttributeSet);
+    public <init>(android.content.Context, android.util.AttributeSet, int);
+}
+
+# Keep Android entry points
+-keep class io.github.dovecoteescapee.byedpi.activities.** { *; }
+-keep class io.github.dovecoteescapee.byedpi.services.** { *; }
+
+# Keep enum valueOf/values used with intent extras and preferences
+-keepclassmembers enum io.github.dovecoteescapee.byedpi.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# Preserve readable stack traces
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
+
+# OkHttp optional platform classes
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**

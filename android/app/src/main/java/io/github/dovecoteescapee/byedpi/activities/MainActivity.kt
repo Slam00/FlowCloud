@@ -30,6 +30,7 @@ import io.github.dovecoteescapee.byedpi.BuildConfig
 import io.github.dovecoteescapee.byedpi.R
 import io.github.dovecoteescapee.byedpi.core.AppRelease
 import io.github.dovecoteescapee.byedpi.core.AppBypassRepository
+import io.github.dovecoteescapee.byedpi.core.AppRoutingMode
 import io.github.dovecoteescapee.byedpi.core.AutoRouteProxy
 import io.github.dovecoteescapee.byedpi.core.WarpRouteInfo
 import io.github.dovecoteescapee.byedpi.services.activeTransport
@@ -68,6 +69,7 @@ class MainActivity : AppCompatActivity() {
     private var updateDialog: androidx.appcompat.app.AlertDialog? = null
     private var pendingUpdateFile: File? = null
     private var updateWorkRunning = false
+    private var exportRedactedLogs = true
 
     companion object {
         private val TAG: String = MainActivity::class.java.simpleName
@@ -75,19 +77,24 @@ class MainActivity : AppCompatActivity() {
         private const val PENDING_UPDATE_PATH = "pending_update_path"
         private const val WARP_PING_INTERVAL_MS = 5_000L
 
-        private fun collectLogs(context: Context): String? =
+        private fun collectLogs(context: Context, redact: Boolean): String? =
             try {
-                val logcat = Runtime.getRuntime()
-                    .exec("logcat *:D -d")
-                    .inputStream.bufferedReader()
-                    .use { it.readText() }
+                val process = ProcessBuilder("logcat", "*:D", "-d")
+                    .redirectErrorStream(true)
+                    .start()
+                val logcat = try {
+                    process.inputStream.bufferedReader().use { it.readText() }
+                } finally {
+                    process.destroy()
+                }
+                val cleanedLogcat = if (redact) DiagnosticsRepository.redactSensitive(logcat) else logcat
                 buildString {
                     appendLine("--- FlowCloud internal diagnostics ---")
-                    append(DiagnosticsRepository.read(context))
+                    append(DiagnosticsRepository.read(context, redact = redact))
                     appendLine()
                     appendLine("--- Android logcat ---")
-                    if (logcat.isBlank()) appendLine("logcat is unavailable on this device.")
-                    else append(logcat)
+                    if (cleanedLogcat.isBlank()) appendLine("logcat is unavailable on this device.")
+                    else append(cleanedLogcat)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to collect logs", e)
@@ -112,30 +119,33 @@ class MainActivity : AppCompatActivity() {
         }
 
     private val logsRegister =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode != RESULT_OK) return@registerForActivityResult
+            val uri = result.data?.data ?: run {
+                Log.e(TAG, "No data in result")
+                return@registerForActivityResult
+            }
+            val redact = exportRedactedLogs
             lifecycleScope.launch(Dispatchers.IO) {
-                val logs = collectLogs(this@MainActivity)
-
+                val logs = collectLogs(this@MainActivity, redact)
                 if (logs == null) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        R.string.logs_failed,
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    val uri = it.data?.data ?: run {
-                        Log.e(TAG, "No data in result")
-                        return@launch
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            R.string.logs_failed,
+                            Toast.LENGTH_SHORT,
+                        ).show()
                     }
-                    contentResolver.openOutputStream(uri)?.use {
-                        try {
-                            it.write(logs.toByteArray())
-                        } catch (e: IOException) {
-                            Log.e(TAG, "Failed to save logs", e)
-                        }
-                    } ?: run {
-                        Log.e(TAG, "Failed to open output stream")
+                    return@launch
+                }
+                contentResolver.openOutputStream(uri)?.use { stream ->
+                    try {
+                        stream.write(logs.toByteArray())
+                    } catch (e: IOException) {
+                        Log.e(TAG, "Failed to save logs", e)
                     }
+                } ?: run {
+                    Log.e(TAG, "Failed to open output stream")
                 }
             }
         }
@@ -329,8 +339,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        updateDialog?.dismiss()
+        updateDialog = null
+        runCatching { unregisterReceiver(receiver) }
         super.onDestroy()
-        unregisterReceiver(receiver)
     }
 
     override fun onRestoreInstanceState(savedInstanceState: Bundle) {
@@ -381,8 +393,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun start() {
         pendingTransport = selectedTransport()
-        setStatus(AppStatus.Connecting, Mode.VPN)
-        updateStatus()
         DiagnosticsRepository.append(
             applicationContext,
             TAG,
@@ -392,6 +402,8 @@ class MainActivity : AppCompatActivity() {
         if (intentPrepare != null) {
             vpnRegister.launch(intentPrepare)
         } else {
+            setStatus(AppStatus.Connecting, Mode.VPN)
+            updateStatus()
             ServiceManager.start(this, Mode.VPN, pendingTransport)
         }
     }
@@ -551,7 +563,7 @@ class MainActivity : AppCompatActivity() {
             else ContextCompat.getColor(this, R.color.flow_text),
         )
         val modeName = getString(
-            when (selectedTransport()) {
+            when (activeTransport ?: selectedTransport()) {
                 TransportMode.Auto -> R.string.mode_auto
                 TransportMode.ByeDpi -> R.string.mode_byedpi
                 TransportMode.Warp -> R.string.mode_warp
@@ -662,9 +674,10 @@ class MainActivity : AppCompatActivity() {
     )
 
     private fun updateExcludedAppsStatus() {
-        val count = appBypass.load().size
-        binding.excludedAppsStatus.text = count.toString()
-        binding.excludedAppsStatus.visibility = if (count > 0) View.VISIBLE else View.GONE
+        val (mode, packages) = appBypass.loadActivePackages()
+        val count = packages.size
+        binding.excludedAppsStatus.text = if (mode == AppRoutingMode.Include) "VPN:$count" else count.toString()
+        binding.excludedAppsStatus.visibility = if (count > 0 || mode == AppRoutingMode.Include) View.VISIBLE else View.GONE
         binding.excludedAppsStatus.contentDescription =
             getString(R.string.excluded_apps_status, count)
     }
@@ -676,6 +689,30 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val currentMode = appBypass.loadMode()
+        val modeItems = arrayOf(
+            getString(R.string.app_routing_mode_exclude),
+            getString(R.string.app_routing_mode_include),
+        )
+        var chosenMode = currentMode
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.app_routing_mode_title)
+            .setSingleChoiceItems(
+                modeItems,
+                if (currentMode == AppRoutingMode.Include) 1 else 0,
+            ) { _, which ->
+                chosenMode = if (which == 1) AppRoutingMode.Include else AppRoutingMode.Exclude
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.app_routing_select_apps) { _, _ ->
+                appBypass.saveMode(chosenMode)
+                updateExcludedAppsStatus()
+                showAppSelectionDialog(chosenMode)
+            }
+            .show()
+    }
+
+    private fun showAppSelectionDialog(mode: AppRoutingMode) {
         binding.selectExcludedAppsButton.isEnabled = false
         lifecycleScope.launch {
             val applications = withContext(Dispatchers.Default) { installedAppChoices() }
@@ -689,18 +726,23 @@ class MainActivity : AppCompatActivity() {
                 return@launch
             }
 
-            val selected = appBypass.load().toMutableSet()
+            val selected = appBypass.loadForMode(mode).toMutableSet()
             val labels = applications.map { "${it.label}\n${it.packageName}" }.toTypedArray()
             val checked = applications.map { it.packageName in selected }.toBooleanArray()
+            val titleRes = if (mode == AppRoutingMode.Include) {
+                R.string.app_routing_mode_include
+            } else {
+                R.string.app_routing_mode_exclude
+            }
             MaterialAlertDialogBuilder(this@MainActivity)
-                .setTitle(R.string.excluded_apps_dialog_title)
+                .setTitle(titleRes)
                 .setMultiChoiceItems(labels, checked) { _, index, isChecked ->
                     val packageName = applications[index].packageName
                     if (isChecked) selected += packageName else selected -= packageName
                 }
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(android.R.string.ok) { _, _ ->
-                    appBypass.save(selected)
+                    appBypass.saveForMode(mode, selected)
                     updateExcludedAppsStatus()
                 }
                 .show()
@@ -711,20 +753,26 @@ class MainActivity : AppCompatActivity() {
     private fun installedAppChoices(): List<InstalledAppChoice> {
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         return packageManager
-        .queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
-        .asSequence()
-        .map { it.activityInfo.applicationInfo }
-        .filter { application -> application.packageName != packageName }
-        .map { application ->
-            InstalledAppChoice(
-                label = application.loadLabel(packageManager).toString()
-                    .ifBlank { application.packageName },
-                packageName = application.packageName,
-            )
-        }
-        .distinctBy { it.packageName }
-        .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
-        .toList()
+            .queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
+            .asSequence()
+            .map { it.activityInfo.applicationInfo }
+            .filter { application ->
+                application.packageName != packageName &&
+                    packageManager.checkPermission(
+                        Manifest.permission.INTERNET,
+                        application.packageName,
+                    ) == PackageManager.PERMISSION_GRANTED
+            }
+            .map { application ->
+                InstalledAppChoice(
+                    label = application.loadLabel(packageManager).toString()
+                        .ifBlank { application.packageName },
+                    packageName = application.packageName,
+                )
+            }
+            .distinctBy { it.packageName }
+            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
+            .toList()
     }
 
     private fun openSettings(screen: SettingsActivity.Screen) {
@@ -737,6 +785,34 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchLogExport() {
+        val actions = arrayOf(
+            getString(R.string.logs_export_redacted),
+            getString(R.string.logs_export_full),
+            getString(R.string.logs_clear_action),
+        )
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.logs_dialog_title)
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> {
+                        exportRedactedLogs = true
+                        startLogCreateDocument()
+                    }
+                    1 -> {
+                        exportRedactedLogs = false
+                        startLogCreateDocument()
+                    }
+                    2 -> {
+                        DiagnosticsRepository.clear(applicationContext)
+                        Toast.makeText(this, R.string.logs_cleared, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun startLogCreateDocument() {
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "text/plain"

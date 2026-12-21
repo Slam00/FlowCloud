@@ -27,6 +27,7 @@ class BlocklistRepository(private val context: Context) {
         const val META_IPV6_URL =
             "https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Subnets/IPv6/meta.lst"
         private const val UPDATE_INTERVAL_MS = 24L * 60L * 60L * 1000L
+        private const val MAX_LIST_BYTES = 4 * 1024 * 1024
         private val SERVICE_LISTS = listOf(
             "cloudflare.lst",
             "cloudfront.lst",
@@ -146,11 +147,41 @@ class BlocklistRepository(private val context: Context) {
             if (connection.responseCode !in 200..299) {
                 throw IllegalStateException("HTTP ${connection.responseCode} while updating lists")
             }
-            return connection.inputStream.bufferedReader().use { it.readText() }
+            val bytes = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var total = 0
+            connection.inputStream.use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > MAX_LIST_BYTES) {
+                        throw IllegalStateException("Blocklist exceeded max size ($MAX_LIST_BYTES bytes)")
+                    }
+                    bytes.write(buffer, 0, read)
+                }
+            }
+            return sanitizeList(bytes.toString(Charsets.UTF_8.name()))
         } finally {
             connection.disconnect()
         }
     }
+
+    /**
+     * Strips wildcards (`*`) and malformed entries so a compromised or noisy third-party
+     * list cannot set `domainRules.all = true` and hijack 100% of user traffic.
+     */
+    internal fun sanitizeList(raw: String): String =
+        raw.lineSequence()
+            .map { it.substringBefore('#').trim() }
+            .filter { line ->
+                line.isNotEmpty() &&
+                    line != "*" &&
+                    !line.contains('*') &&
+                    line.length <= 253 &&
+                    line.none { ch -> ch.isISOControl() || ch.isWhitespace() }
+            }
+            .joinToString("\n")
 
     private fun writeAtomic(name: String, content: String) {
         val target = File(directory, name)

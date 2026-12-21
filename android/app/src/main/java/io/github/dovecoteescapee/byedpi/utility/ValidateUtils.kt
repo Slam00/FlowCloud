@@ -7,16 +7,15 @@ import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceFragmentCompat
 
+import io.github.dovecoteescapee.byedpi.core.VpnRoutePlanner
+
 private const val TAG = "ValidateUtils"
 
 fun checkIp(ip: String): Boolean =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         InetAddresses.isNumericAddress(ip)
     } else {
-        // This pattern doesn't not support IPv6
-        // @Suppress("DEPRECATION")
-        // Patterns.IP_ADDRESS.matcher(ip).matches()
-        true
+        VpnRoutePlanner.parseNumericAddress(ip) != null
     }
 
 fun checkNotLocalIp(ip: String): Boolean =
@@ -25,10 +24,9 @@ fun checkNotLocalIp(ip: String): Boolean =
             !it.isAnyLocalAddress && !it.isLoopbackAddress
         }
     } else {
-        // This pattern doesn't not support IPv6
-        // @Suppress("DEPRECATION")
-        // Patterns.IP_ADDRESS.matcher(ip).matches()
-        true
+        VpnRoutePlanner.parseNumericAddress(ip)?.let {
+            !it.isAnyLocalAddress && !it.isLoopbackAddress
+        } ?: false
     }
 
 fun PreferenceFragmentCompat.setEditTestPreferenceListenerPort(key: String) {

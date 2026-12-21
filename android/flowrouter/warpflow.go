@@ -36,6 +36,9 @@ func (b *countingBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	if err != nil {
 		return nil, actual, err
 	}
+	// Bind UDP sockets to the chosen physical network immediately after Open()
+	// so initial AWG decoys and WireGuard handshakes never leak on unbound sockets.
+	bindWireGuardSockets(b.Bind)
 	wrapped := make([]conn.ReceiveFunc, len(functions))
 	for index, receive := range functions {
 		receive := receive
@@ -77,12 +80,19 @@ func (b *countingBind) PeekLookAtSocketFd6() (int, error) {
 	return -1, errors.ErrUnsupported
 }
 
-// traffic returns the WireGuard bytes received and sent and the packets sent.
+// traffic returns the tunnel bytes received and sent and the packets sent,
+// covering both AmneziaWG (countingBind) and MASQUE (masqueTrafficStats).
 func (t *warpTunnel) traffic() (rx, tx, sent uint64, ok bool) {
-	if t == nil || t.bind == nil {
+	if t == nil {
 		return 0, 0, 0, false
 	}
-	return t.bind.rx.Load(), t.bind.tx.Load(), t.bind.sent.Load(), true
+	if t.bind != nil {
+		return t.bind.rx.Load(), t.bind.tx.Load(), t.bind.sent.Load(), true
+	}
+	if t.masqueStats != nil {
+		return t.masqueStats.rx.Load(), t.masqueStats.tx.Load(), t.masqueStats.sent.Load(), true
+	}
+	return 0, 0, 0, false
 }
 
 // reconnect moves an AmneziaWG tunnel to a new random source port with a new
@@ -152,18 +162,28 @@ func (t *trackedConns) count() int {
 	return len(t.conns)
 }
 
-// closeAll closes every tracked connection and reports how many there were.
-func (t *trackedConns) closeAll() int {
+// snapshot returns the currently open tracked connections.
+func (t *trackedConns) snapshot() []*trackedConn {
 	t.mutex.Lock()
 	conns := make([]*trackedConn, 0, len(t.conns))
 	for connection := range t.conns {
 		conns = append(conns, connection)
 	}
 	t.mutex.Unlock()
+	return conns
+}
+
+// closeSnapshot closes only the connections captured in an earlier snapshot.
+func (t *trackedConns) closeSnapshot(conns []*trackedConn) int {
 	for _, connection := range conns {
 		_ = connection.Close()
 	}
 	return len(conns)
+}
+
+// closeAll closes every tracked connection and reports how many there were.
+func (t *trackedConns) closeAll() int {
+	return t.closeSnapshot(t.snapshot())
 }
 
 // warpDataTarget answers a plain HTTP request from the same Cloudflare edge as
@@ -174,6 +194,10 @@ const warpDataTarget = "1.1.1.1:80"
 // that completes TCP handshakes but returns no data has been seen, so a
 // handshake alone is no proof of life.
 func expectHTTP(ctx context.Context, connection net.Conn) error {
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = connection.Close()
+	})
+	defer stopCancel()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
 	}

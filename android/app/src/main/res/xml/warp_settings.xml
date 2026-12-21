@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Settings → WARP: used in the Авто and WARP modes. -->
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:tag="warp_settings">
 
     <Preference
@@ -20,6 +21,24 @@
             android:entries="@array/warp_avoid_colos"
             android:entryValues="@array/warp_avoid_colos_entries"
             android:defaultValue="@array/warp_avoid_colos_entries" />
+
+    </androidx.preference.PreferenceCategory>
+
+    <androidx.preference.PreferenceCategory
+        android:title="@string/warp_masque_category">
+
+        <com.takisoft.preferencex.EditTextPreference
+            android:key="warp_masque_sni"
+            android:title="@string/warp_masque_sni_setting"
+            android:dialogMessage="@string/warp_masque_sni_dialog"
+            android:defaultValue="speed.cloudflare.com"
+            app:useSimpleSummaryProvider="true" />
+
+        <SwitchPreference
+            android:key="warp_masque_l4"
+            android:title="@string/warp_masque_l4_setting"
+            android:summary="@string/warp_masque_l4_summary"
+            android:defaultValue="false" />
 
     </androidx.preference.PreferenceCategory>
 

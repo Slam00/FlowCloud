@@ -30,14 +30,23 @@ import (
 // so Go sockets must be bound explicitly or they follow the system default network,
 // which can differ from the one ByeDPI uses during a network switch.
 var physicalNetworkHandle atomic.Int64
+var physicalNetworkGeneration atomic.Uint64
 
 //export FlowRouterSetPhysicalNetwork
 func FlowRouterSetPhysicalNetwork(handle C.longlong) {
-	physicalNetworkHandle.Store(int64(handle))
+	defer func() {
+		if r := recover(); r != nil {
+			recordBridgePanic("FlowRouterSetPhysicalNetwork", r)
+		}
+	}()
+	previous := physicalNetworkHandle.Swap(int64(handle))
+	if previous != int64(handle) {
+		physicalNetworkGeneration.Add(1)
+	}
 	if handle == 0 {
 		flowRouterLogf("Physical network binding cleared; using the system default network")
 	} else {
-		flowRouterLogf("Outbound sockets bound to physical network handle %d", int64(handle))
+		flowRouterLogf("Outbound sockets bound to physical network handle %d (gen %d)", int64(handle), physicalNetworkGeneration.Load())
 	}
 }
 
@@ -74,6 +83,22 @@ func physicalNetworkControl(_ string, address string, raw syscall.RawConn) error
 // physicalDialer returns a dialer whose sockets use the chosen physical network.
 func physicalDialer() *net.Dialer {
 	return &net.Dialer{Control: physicalNetworkControl}
+}
+
+// physicalUDPListenConfig returns a ListenConfig whose UDP sockets are bound to
+// the chosen physical network and tuned with larger buffers and PMTUD options.
+func physicalUDPListenConfig(ipv6 bool) *net.ListenConfig {
+	return &net.ListenConfig{
+		Control: func(network, address string, raw syscall.RawConn) error {
+			if err := physicalNetworkControl(network, address, raw); err != nil {
+				return err
+			}
+			_ = raw.Control(func(fd uintptr) {
+				tuneUDPSocketFd(int(fd), ipv6)
+			})
+			return nil
+		},
+	}
 }
 
 // bindWireGuardSockets binds the WireGuard UDP sockets (created by conn.StdNetBind)

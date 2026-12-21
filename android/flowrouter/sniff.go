@@ -31,7 +31,11 @@ func sniffHTTPHost(data []byte) string {
 	if !valid {
 		return ""
 	}
-	for _, line := range strings.Split(string(data), "\r\n") {
+	headerBlock := data
+	if idx := bytes.Index(data, []byte("\r\n\r\n")); idx >= 0 {
+		headerBlock = data[:idx]
+	}
+	for _, line := range strings.Split(string(headerBlock), "\r\n") {
 		name, value, ok := strings.Cut(line, ":")
 		if ok && strings.EqualFold(strings.TrimSpace(name), "host") {
 			return strings.TrimSpace(value)

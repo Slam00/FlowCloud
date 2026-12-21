@@ -111,6 +111,7 @@ func TestClassifyInitial(t *testing.T) {
 		"truncated hello":  {hello[:len(hello)-3], initialOpaque},
 		"http get":         {[]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"), initialHTTP},
 		"http head":        {[]byte("HEAD / HTTP/1.1\r\nHost: example.com\r\n\r\n"), initialHTTP},
+		"http pipelined":   {[]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\nPOST /pay HTTP/1.1\r\nHost: example.com\r\n\r\n"), initialOpaque},
 		"http post":        {[]byte("POST /pay HTTP/1.1\r\nHost: example.com\r\n\r\n"), initialOpaque},
 		"partial http get": {[]byte("GET / HTTP/1.1\r\nHost: exa"), initialOpaque},
 		"opaque":           {[]byte{0xef, 1, 2, 3}, initialOpaque},

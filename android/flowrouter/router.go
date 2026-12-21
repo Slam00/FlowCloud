@@ -30,11 +30,12 @@ type flowRouter struct {
 	cancel  context.CancelFunc
 	listen  net.Listener
 
-	warpMutex       sync.Mutex
-	warp            *warpTunnel
-	warpErr         error
-	warpTried       time.Time
-	warpProbeTarget string
+	warpMutex           sync.Mutex
+	warp                *warpTunnel
+	warpErr             error
+	warpTried           time.Time
+	warpProbeTarget     string
+	warpProbeResolvedAt time.Time
 	// Health watching and background replacement (warphealth.go).
 	warpReselecting  bool
 	warpDialFailures int
@@ -70,11 +71,25 @@ type flowRouter struct {
 	openWarpRoute    func(context.Context) (*warpTunnel, error)
 	// openWarpPair opens one known pair (backups); tests replace it.
 	openWarpPair func(ctx context.Context, config warpConfig, candidate warpCandidate, probeTarget string, timeout time.Duration) (*warpTunnel, error)
+	activeConns  trackedConns
+	dnsSem       chan struct{}
 	closeOnce    sync.Once
 	wait         sync.WaitGroup
 }
 
-const warpRetryInterval = 30 * time.Second
+const (
+	warpRetryInterval    = 30 * time.Second
+	warpUDPIdleTimeout   = 90 * time.Second
+	dnsMaxConcurrent     = 64
+	droppedQUICMaxBudget = 1024
+)
+
+var udpBufferPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 65535)
+		return &buf
+	},
+}
 
 func newFlowRouter(listenAddress, byeDPIAddress, dnsRelayAddress, warpRulesText, byeDPIRulesText, warpJSON string, options routerOptions) (*flowRouter, error) {
 	if _, err := net.ResolveTCPAddr("tcp", listenAddress); err != nil {
@@ -105,6 +120,7 @@ func newFlowRouter(listenAddress, byeDPIAddress, dnsRelayAddress, warpRulesText,
 	} else {
 		setWarpAvoidColos(nil)
 	}
+	setMasqueSNI(options.MasqueSNI)
 	router := &flowRouter{
 		listenAddress: listenAddress,
 		byeDPIAddress: byeDPIAddress,
@@ -119,6 +135,7 @@ func newFlowRouter(listenAddress, byeDPIAddress, dnsRelayAddress, warpRulesText,
 		timings:       defaultAutoTimings,
 		context:       ctx,
 		cancel:        cancel,
+		dnsSem:        make(chan struct{}, dnsMaxConcurrent),
 	}
 	router.dial = router.dialRouteDefault
 	router.warpCheck = make(chan struct{}, 1)
@@ -141,11 +158,18 @@ func (r *flowRouter) exchangeDNSViaRelayContext(ctx context.Context, query []byt
 	if r.dnsRelay == nil {
 		return nil, errors.New("DNS relay is unavailable")
 	}
+	if len(query) < 12 {
+		return nil, errors.New("DNS query is too short")
+	}
 	connection, err := net.DialUDP("udp4", nil, r.dnsRelay)
 	if err != nil {
 		return nil, err
 	}
 	defer connection.Close()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = connection.Close()
+	})
+	defer stopCancel()
 	deadline := time.Now().Add(9 * time.Second)
 	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
 		deadline = contextDeadline
@@ -154,15 +178,20 @@ func (r *flowRouter) exchangeDNSViaRelayContext(ctx context.Context, query []byt
 	if _, err = connection.Write(query); err != nil {
 		return nil, err
 	}
-	response := make([]byte, 65535)
+	bufPtr := udpBufferPool.Get().(*[]byte)
+	response := *bufPtr
 	count, err := connection.Read(response)
 	if err != nil {
+		udpBufferPool.Put(bufPtr)
 		return nil, err
 	}
 	if count < 12 || response[0] != query[0] || response[1] != query[1] || response[2]&0x80 == 0 {
+		udpBufferPool.Put(bufPtr)
 		return nil, errors.New("invalid response from DNS relay")
 	}
-	return append([]byte(nil), response[:count]...), nil
+	result := append([]byte(nil), response[:count]...)
+	udpBufferPool.Put(bufPtr)
+	return result, nil
 }
 
 func (r *flowRouter) resolveWarpHost(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -217,6 +246,7 @@ func (r *flowRouter) start() error {
 			r.warpErr = fmt.Errorf("resolve WARP data probe through encrypted DNS: %w", resolveErr)
 		} else {
 			r.warpProbeTarget = net.JoinHostPort(probeAddresses[0].String(), "443")
+			r.warpProbeResolvedAt = time.Now()
 			flowRouterLogf("WARP data probe resolved through encrypted DNS: %s", r.warpProbeTarget)
 			r.warp, r.warpErr = openWorkingWarp(
 				probeContext,
@@ -277,6 +307,7 @@ func (r *flowRouter) close() {
 		if r.listen != nil {
 			_ = r.listen.Close()
 		}
+		r.activeConns.closeAll()
 		warpClosed := make(chan struct{})
 		go func() {
 			r.warpMutex.Lock()
@@ -311,6 +342,7 @@ func (r *flowRouter) close() {
 }
 
 func (r *flowRouter) handle(connection net.Conn) {
+	connection = r.activeConns.wrap(connection)
 	defer connection.Close()
 	_ = connection.SetDeadline(time.Now().Add(30 * time.Second))
 	command, target, err := negotiateSocks(connection)
@@ -371,7 +403,9 @@ func (r *flowRouter) handleConnect(client net.Conn, target socksTarget) {
 	}
 	key := routeKey(host, target)
 	if autoFallback && isYouTubeHost(host) && !useByeDPI && r.youtubeViaWarp() && r.routeAvailable(routeWarp) {
-		r.routes.remember(key, routeWarp)
+		if existing, ok := r.routes.lookup(key); !ok || existing != routeWarp {
+			r.routes.remember(key, routeWarp)
+		}
 	}
 	var learned routeKind
 	hasLearned := false
@@ -416,7 +450,7 @@ func (r *flowRouter) handleConnect(client net.Conn, target socksTarget) {
 	if err != nil {
 		return
 	}
-	upstream := result.upstream
+	upstream := r.activeConns.wrap(result.upstream)
 	defer upstream.Close()
 	if result.route == routeWarp {
 		flowRouterLogf("TCP route WARP connected: host=%s target=%s", host, target.address())
@@ -529,7 +563,12 @@ func (r *flowRouter) warpInfo(measurePing bool) warpInfo {
 }
 
 func (r *flowRouter) warpSelection() warpSelection {
-	return warpSelection{cache: r.endpoints, networkKey: r.options.NetworkKey}
+	return warpSelection{
+		cache:      r.endpoints,
+		networkKey: r.options.NetworkKey,
+		masqueL4:   r.options.MasqueL4,
+		onFatal:    r.requestWarpCheck,
+	}
 }
 
 func (r *flowRouter) dialWarp(ctx context.Context, target string) (net.Conn, error) {
@@ -589,6 +628,9 @@ func (r *flowRouter) dialWarpNetwork(ctx context.Context, network, target string
 }
 
 func (r *flowRouter) exchangeDNSOverWarp(target socksTarget, query []byte) ([]byte, error) {
+	if len(query) < 12 {
+		return nil, errors.New("DNS query is too short")
+	}
 	ctx, cancel := context.WithTimeout(r.context, 6*time.Second)
 	defer cancel()
 	connection, err := r.dialWarpNetwork(ctx, "tcp", target.address())
@@ -596,6 +638,10 @@ func (r *flowRouter) exchangeDNSOverWarp(target socksTarget, query []byte) ([]by
 		return nil, err
 	}
 	defer connection.Close()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = connection.Close()
+	})
+	defer stopCancel()
 	_ = connection.SetDeadline(time.Now().Add(6 * time.Second))
 	packet := make([]byte, 2+len(query))
 	binary.BigEndian.PutUint16(packet[:2], uint16(len(query)))
@@ -628,11 +674,17 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 	if writeSocksReply(control, 0, local.LocalAddr()) != nil {
 		return
 	}
-	upstream, err := openUpstreamUDP(r.byeDPIAddress)
-	if err != nil {
-		return
+	// In WARP-only mode or Auto without ByeDPI, UDP does not need ByeDPI at all
+	// (and must not break if ByeDPI is unavailable).
+	needByeDPIUDP := !r.warpRules.all && !r.autoWithoutByeDPI()
+	var upstream *upstreamUDP
+	if needByeDPIUDP {
+		upstream, err = openUpstreamUDP(r.byeDPIAddress)
+		if err != nil {
+			return
+		}
+		defer upstream.close()
 	}
-	defer upstream.close()
 
 	clientState := &udpClientState{}
 	type pendingWarpPacket struct {
@@ -643,6 +695,7 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 		connection net.Conn
 		opening    bool
 		pending    []pendingWarpPacket
+		allowFallback bool
 	}
 	warpConnections := make(map[string]*warpUDPState)
 	var warpConnectionsMutex sync.Mutex
@@ -654,7 +707,9 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 	droppedQUIC := map[string]bool{}
 	udpClosed := false
 	sendViaByeDPI := func(packet []byte) {
-		_, _ = upstream.socket.WriteToUDP(packet, upstream.target)
+		if upstream != nil {
+			_, _ = upstream.socket.WriteToUDP(packet, upstream.target)
+		}
 	}
 	defer func() {
 		warpConnectionsMutex.Lock()
@@ -668,40 +723,58 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 		warpConnectionsMutex.Unlock()
 	}()
 	done := make(chan struct{})
-	go func() {
-		buffer := make([]byte, 65535)
-		for {
-			count, _, err := upstream.socket.ReadFromUDP(buffer)
-			if err != nil {
-				close(done)
-				return
-			}
-			packet := append([]byte(nil), buffer[:count]...)
-			if frame, parseErr := parseUDPFrame(packet); parseErr == nil && frame.target.port == 53 {
-				if message, ok := parseDNSMessage(frame.payload); ok && message.response {
-					r.dns.rememberAnswers(message.id, message.addresses, message.ttl)
+	if upstream != nil {
+		r.wait.Add(1)
+		go func() {
+			defer r.wait.Done()
+			bufPtr := udpBufferPool.Get().(*[]byte)
+			defer udpBufferPool.Put(bufPtr)
+			buffer := *bufPtr
+			for {
+				count, _, err := upstream.socket.ReadFromUDP(buffer)
+				if err != nil {
+					close(done)
+					return
 				}
-			} else if parseErr == nil && frame.target.port == 443 && autoQUIC {
-				stalls.down(frame.target.address())
+				packet := append([]byte(nil), buffer[:count]...)
+				if frame, parseErr := parseUDPFrame(packet); parseErr == nil && frame.target.port == 53 {
+					if message, ok := parseDNSMessage(frame.payload); ok && message.response {
+						r.dns.rememberAnswers(message.id, message.addresses, message.ttl)
+					}
+				} else if parseErr == nil && frame.target.port == 443 && autoQUIC {
+					stalls.down(frame.target.address())
+				}
+				clientState.mutex.Lock()
+				clientAddress := clientState.address
+				clientState.mutex.Unlock()
+				if clientAddress != nil {
+					_, _ = local.WriteToUDP(packet, clientAddress)
+				}
 			}
-			clientState.mutex.Lock()
-			clientAddress := clientState.address
-			clientState.mutex.Unlock()
-			if clientAddress != nil {
-				_, _ = local.WriteToUDP(packet, clientAddress)
-			}
+		}()
+	}
+
+	stopUDPOnRouterClose := context.AfterFunc(r.context, func() {
+		_ = local.Close()
+		if upstream != nil {
+			upstream.close()
 		}
-	}()
+	})
+	defer stopUDPOnRouterClose()
 
 	r.wait.Add(1)
 	go func() {
 		defer r.wait.Done()
 		_, _ = io.Copy(io.Discard, control)
 		_ = local.Close()
-		_ = upstream.socket.Close()
+		if upstream != nil {
+			_ = upstream.socket.Close()
+		}
 	}()
 
-	buffer := make([]byte, 65535)
+	bufPtr := udpBufferPool.Get().(*[]byte)
+	defer udpBufferPool.Put(bufPtr)
+	buffer := *bufPtr
 	for {
 		count, clientAddress, err := local.ReadFromUDP(buffer)
 		if err != nil {
@@ -714,24 +787,39 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 		frame, parseErr := parseUDPFrame(packet)
 		if parseErr == nil {
 			if frame.target.port == 53 {
-				message, validQuery := parseDNSMessage(frame.payload)
-				if validQuery && !message.response {
-					r.dns.rememberQuery(message.id, message.question)
+				if len(frame.payload) < 12 {
+					continue
 				}
+				message, validQuery := parseDNSMessage(frame.payload)
 				question := message.question
+				queryID := message.id
 				query := append([]byte(nil), frame.payload...)
 				originalPacket := append([]byte(nil), packet...)
 				target := frame.target
 				clientCopy := *clientAddress
+				select {
+				case r.dnsSem <- struct{}{}:
+				default:
+					// Bound DNS goroutines under query storms.
+					continue
+				}
 				r.wait.Add(1)
 				go func() {
 					defer r.wait.Done()
+					defer func() { <-r.dnsSem }()
 					response, dnsErr := r.exchangeDNSViaRelay(query)
 					if dnsErr != nil {
 						response, dnsErr = r.exchangeDNSOverWarp(target, query)
 					}
 					if dnsErr != nil {
-						_, _ = upstream.socket.WriteToUDP(originalPacket, upstream.target)
+						// Never leak plaintext UDP/53 to ISP via ByeDPI in WARP-only
+						// or Auto-without-ByeDPI mode.
+						if upstream != nil && !r.warpRules.all && !r.autoWithoutByeDPI() {
+							if validQuery && !message.response {
+								r.dns.rememberQuery(queryID, question)
+							}
+							_, _ = upstream.socket.WriteToUDP(originalPacket, upstream.target)
+						}
 						return
 					}
 					if answer, ok := parseDNSMessage(response); ok && answer.response {
@@ -764,6 +852,9 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 					// the first megabytes. Without an answer the app switches to TCP,
 					// which goes through ByeDPI at full speed.
 					if !droppedQUIC[key] {
+						if len(droppedQUIC) >= droppedQUICMaxBudget {
+							clear(droppedQUIC)
+						}
 						droppedQUIC[key] = true
 						flowRouterLogf("QUIC to YouTube dropped: host=%s target=%s; the app uses TCP through ByeDPI", key, frame.target.address())
 					}
@@ -774,9 +865,12 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 						key, frame.target.address(), r.routes.ttl)
 				}
 			}
-			if r.warpRules.matches(host) || r.warpRules.matches(frame.target.host) ||
-				(r.autoWithoutByeDPI() && (r.byeDPIRules.matches(host) || r.byeDPIRules.matches(frame.target.host))) ||
-				(!r.warpRules.all && r.learnedWarp(host, frame.target.host)) {
+			pinnedWarp := r.warpRules.all || r.warpRules.matches(host) || r.warpRules.matches(frame.target.host) ||
+				(r.autoWithoutByeDPI() && (r.byeDPIRules.matches(host) || r.byeDPIRules.matches(frame.target.host)))
+			if pinnedWarp || (!r.warpRules.all && r.learnedWarp(host, frame.target.host)) {
+				// Never leak WARP-only, split-tunnel WARP, or Auto-without-ByeDPI UDP
+				// packets directly out via ByeDPI.
+				allowFallback := !pinnedWarp && !r.autoWithoutByeDPI() && upstream != nil
 				key := frame.target.address()
 				queued := pendingWarpPacket{
 					payload:  append([]byte(nil), frame.payload...),
@@ -785,7 +879,7 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 				warpConnectionsMutex.Lock()
 				state := warpConnections[key]
 				if state == nil {
-					state = &warpUDPState{opening: true, pending: []pendingWarpPacket{queued}}
+					state = &warpUDPState{opening: true, pending: []pendingWarpPacket{queued}, allowFallback: allowFallback}
 					warpConnections[key] = state
 					target := frame.target
 					warpTimeout := 4 * time.Second
@@ -806,9 +900,12 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 							}
 							delete(warpConnections, key)
 							pending := state.pending
+							fallback := state.allowFallback
 							warpConnectionsMutex.Unlock()
-							for _, queuedPacket := range pending {
-								sendViaByeDPI(queuedPacket.original)
+							if fallback {
+								for _, queuedPacket := range pending {
+									sendViaByeDPI(queuedPacket.original)
+								}
 							}
 							return
 						}
@@ -833,6 +930,7 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 							warpConnectionsMutex.Unlock()
 
 							for index, queuedPacket := range pending {
+								_ = connection.SetReadDeadline(time.Now().Add(warpUDPIdleTimeout))
 								if _, writeErr := connection.Write(queuedPacket.payload); writeErr != nil {
 									warpConnectionsMutex.Lock()
 									if warpConnections[key] == state {
@@ -841,10 +939,13 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 									remainder := append([]pendingWarpPacket(nil), pending[index:]...)
 									remainder = append(remainder, state.pending...)
 									state.pending = nil
+									fallback := state.allowFallback
 									warpConnectionsMutex.Unlock()
 									_ = connection.Close()
-									for _, fallbackPacket := range remainder {
-										sendViaByeDPI(fallbackPacket.original)
+									if fallback {
+										for _, fallbackPacket := range remainder {
+											sendViaByeDPI(fallbackPacket.original)
+										}
 									}
 									return
 								}
@@ -869,14 +970,19 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 						warpConnectionsMutex.Unlock()
 						continue
 					}
+					fallback := state.allowFallback
 					warpConnectionsMutex.Unlock()
-					sendViaByeDPI(packet)
+					if fallback {
+						sendViaByeDPI(packet)
+					}
 					continue
 				}
 
 				connection := state.connection
+				fallback := state.allowFallback
 				warpConnectionsMutex.Unlock()
 				if connection != nil {
+					_ = connection.SetReadDeadline(time.Now().Add(warpUDPIdleTimeout))
 					if _, writeErr := connection.Write(frame.payload); writeErr == nil {
 						continue
 					}
@@ -887,9 +993,14 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 					warpConnectionsMutex.Unlock()
 					_ = connection.Close()
 				}
-				sendViaByeDPI(packet)
+				if fallback {
+					sendViaByeDPI(packet)
+				}
 				continue
 			}
+		}
+		if upstream == nil {
+			continue
 		}
 		if _, err = upstream.socket.WriteToUDP(packet, upstream.target); err != nil {
 			return
@@ -903,8 +1014,11 @@ func (r *flowRouter) handleUDP(control net.Conn) {
 }
 
 func relayWarpUDP(connection net.Conn, target socksTarget, local *net.UDPConn, client *udpClientState) {
-	buffer := make([]byte, 65535)
+	bufPtr := udpBufferPool.Get().(*[]byte)
+	defer udpBufferPool.Put(bufPtr)
+	buffer := *bufPtr
 	for {
+		_ = connection.SetReadDeadline(time.Now().Add(warpUDPIdleTimeout))
 		count, err := connection.Read(buffer)
 		if err != nil {
 			return

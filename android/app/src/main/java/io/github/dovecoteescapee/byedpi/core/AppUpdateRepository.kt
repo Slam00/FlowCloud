@@ -43,13 +43,22 @@ class AppUpdateRepository(private val context: Context) {
         private const val LAST_CHECK_KEY = "last_check"
         private const val DISMISSED_VERSION_KEY = "dismissed_version"
         private const val MAX_APK_SIZE = 250L * 1024L * 1024L
+        private val TRUSTED_DOWNLOAD_HOSTS = setOf(
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        )
+        private val sharedClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(90, TimeUnit.SECONDS)
+                .followSslRedirects(false)
+                .build()
+        }
     }
 
     private val preferences = context.getSharedPreferences("app_updates", Context.MODE_PRIVATE)
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient get() = sharedClient
 
     fun shouldCheckAutomatically(now: Long = System.currentTimeMillis()): Boolean {
         val lastCheck = preferences.getLong(LAST_CHECK_KEY, 0L)
@@ -105,11 +114,12 @@ class AppUpdateRepository(private val context: Context) {
         }
 
         val updateDirectory = File(context.cacheDir, "updates").apply { mkdirs() }
+        // Reap older cached APKs so cacheDir/updates does not grow without bound.
+        updateDirectory.listFiles()?.forEach { old -> runCatching { old.delete() } }
         val safeVersion = release.version.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val destination = File(updateDirectory, "FlowCloud-$safeVersion.apk")
         val temporary = File(updateDirectory, "FlowCloud-$safeVersion.apk.part")
-        destination.delete()
-        temporary.delete()
+        validateDownloadUrl(release.downloadUrl)
 
         val request = Request.Builder()
             .url(release.downloadUrl)
@@ -188,14 +198,28 @@ class AppUpdateRepository(private val context: Context) {
             throw IOException("Release APK has no SHA-256 digest")
         }
 
+        val downloadUrl = apk.getString("browser_download_url")
+        validateDownloadUrl(downloadUrl)
+
         return AppRelease(
             version = version,
             title = payload.optString("name").ifBlank { version },
             notes = payload.optString("body").trim().take(4_000),
-            downloadUrl = apk.getString("browser_download_url"),
+            downloadUrl = downloadUrl,
             size = apk.getLong("size"),
             sha256 = digest,
         )
+    }
+
+    private fun validateDownloadUrl(rawUrl: String) {
+        val uri = runCatching { java.net.URI(rawUrl) }.getOrNull()
+            ?: throw UpdateVerificationException("Malformed APK download URL")
+        val host = uri.host?.lowercase().orEmpty()
+        if (!uri.scheme.equals("https", ignoreCase = true) ||
+            (host !in TRUSTED_DOWNLOAD_HOSTS && !host.endsWith(".githubusercontent.com"))
+        ) {
+            throw UpdateVerificationException("Untrusted APK download URL host")
+        }
     }
 
     private fun assetPriority(name: String): Int = when {
@@ -223,21 +247,32 @@ class AppUpdateRepository(private val context: Context) {
         if (downloaded.packageName != context.packageName) {
             throw UpdateVerificationException("APK package name does not match")
         }
+        val currentVersionCode = packageVersionCode(current)
+        val downloadedVersionCode = packageVersionCode(downloaded)
+        if (downloadedVersionCode <= currentVersionCode) {
+            throw UpdateVerificationException("APK versionCode is not newer than installed app")
+        }
 
         val currentSigners = signerDigests(current)
         val downloadedSigners = signerDigests(downloaded)
         if (currentSigners.isEmpty() || downloadedSigners.isEmpty() ||
-            currentSigners.intersect(downloadedSigners).isEmpty()
+            currentSigners != downloadedSigners
         ) {
             throw UpdateVerificationException("APK signature does not match installed app")
         }
     }
 
     @Suppress("DEPRECATION")
+    private fun packageVersionCode(info: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+        else info.versionCode.toLong()
+
+    @Suppress("DEPRECATION")
     private fun signerDigests(info: PackageInfo): Set<String> {
         val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val signingInfo = info.signingInfo ?: return emptySet()
-            signingInfo.signingCertificateHistory ?: signingInfo.apkContentsSigners
+            if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
+            else signingInfo.signingCertificateHistory ?: signingInfo.apkContentsSigners
         } else {
             info.signatures
         } ?: return emptySet()

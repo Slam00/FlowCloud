@@ -36,6 +36,14 @@ object ByeDpiAutoStrategies {
     private val autoOptions = setOf("-A", "--auto")
     private val timeoutOptions = setOf("-T", "--timeout")
 
+    private fun hasShortOrLongOption(args: Array<String>, shortFlag: String, longFlag: String): Boolean =
+        args.any { arg ->
+            arg == shortFlag ||
+                arg.startsWith(shortFlag) && arg.length > shortFlag.length && !arg.startsWith("--") ||
+                arg == longFlag ||
+                arg.startsWith("$longFlag=")
+        }
+
     /**
      * Returns [args] with the fallback groups appended, or [args] unchanged if
      * the user already configured auto groups on the command line.
@@ -45,11 +53,11 @@ object ByeDpiAutoStrategies {
         cacheDir: File?,
         cacheTtlSeconds: Long = DEFAULT_CACHE_TTL_SECONDS,
     ): Array<String> {
-        if (args.any { arg -> autoOptions.any { arg == it || arg.startsWith("$it=") } }) {
+        if (hasShortOrLongOption(args, "-A", "--auto")) {
             return args
         }
         val result = args.toMutableList()
-        if (args.none { arg -> timeoutOptions.any { arg == it || arg.startsWith("$it=") } }) {
+        if (!hasShortOrLongOption(args, "-T", "--timeout")) {
             result += listOf("-T", TIMEOUT_SECONDS)
         }
         strategies.forEachIndexed { index, strategy ->

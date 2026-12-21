@@ -75,3 +75,22 @@ func TestDNSAnswerI1IsAValidResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestGenQUICI1MeetsRFC9000MinimumSize(t *testing.T) {
+	rng := mrand.New(mrand.NewSource(7))
+	chain, err := genQUICI1(rng, "www.cloudflare.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expanded := expandCPS(t, chain)
+	if len(expanded) < 1200 {
+		t.Fatalf("QUIC I1 expanded length = %d, want >= 1200", len(expanded))
+	}
+}
+
+func TestSanitizeJNIUTF8StripsUnsafeBytes(t *testing.T) {
+	got := sanitizeJNIUTF8("ok\x00bad\xffemoji😀\nline\t2")
+	if got != "ok bad?emoji \nline\t2" {
+		t.Fatalf("sanitizeJNIUTF8 = %q", got)
+	}
+}

@@ -57,4 +57,21 @@
     <string name="byedpi_note_auto">Режим «Авто»: ByeDPI открывает сайты, которые не работают напрямую. Если ваша стратегия не помогла, пробуются встроенные запасные.</string>
     <string name="byedpi_note_byedpi">Режим ByeDPI: весь трафик идёт через ByeDPI. Если ваша стратегия не помогла, пробуются встроенные запасные.</string>
     <string name="byedpi_note_warp">Режим WARP: сайты открываются через WARP, а ByeDPI нужен только для связи с сервером регистрации WARP.</string>
+    <string name="allow_lan_setting">Разрешить локальную сеть (LAN)</string>
+    <string name="allow_lan_summary">Направлять локальные адреса (роутер, Chromecast, принтеры) напрямую, мимо VPN</string>
+    <string name="warp_masque_category">MASQUE (HTTP/3 и HTTP/2)</string>
+    <string name="warp_masque_sni_setting">SNI для MASQUE</string>
+    <string name="warp_masque_sni_dialog">Оставьте пустым для speed.cloudflare.com</string>
+    <string name="warp_masque_l4_setting">Экспериментальный L4 (HTTP/3 TCP)</string>
+    <string name="warp_masque_l4_summary">Проксировать TCP напрямую через HTTP/3 CONNECT мимо gVisor (быстрее при работе через MASQUE H3)</string>
+    <string name="app_routing_mode_title">Режим выбора приложений</string>
+    <string name="app_routing_mode_exclude">Исключить выбранные (обход VPN)</string>
+    <string name="app_routing_mode_include">Только выбранные (через VPN)</string>
+    <string name="app_routing_include_short">Только выбранные приложения идут через FlowCloud</string>
+    <string name="app_routing_select_apps">Список приложений…</string>
+    <string name="logs_dialog_title">Диагностический журнал</string>
+    <string name="logs_export_redacted">Сохранить (обезличенный)</string>
+    <string name="logs_export_full">Сохранить (полный, с доменами/IP)</string>
+    <string name="logs_clear_action">Очистить журнал</string>
+    <string name="logs_cleared">Журнал очищен</string>
 </resources>

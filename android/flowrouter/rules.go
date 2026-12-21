@@ -75,7 +75,18 @@ func (r domainRules) matches(host string) bool {
 	}
 }
 
+const (
+	dnsCacheMaxEntries   = 4096
+	dnsQueriesMaxEntries = 2048
+	dnsQueryTTL          = 30 * time.Second
+)
+
 type cachedDomain struct {
+	host      string
+	expiresAt time.Time
+}
+
+type cachedQuery struct {
 	host      string
 	expiresAt time.Time
 }
@@ -83,13 +94,13 @@ type cachedDomain struct {
 type dnsCache struct {
 	mutex   sync.Mutex
 	byIP    map[string]cachedDomain
-	queries map[uint16]string
+	queries map[uint16]cachedQuery
 }
 
 func newDNSCache() *dnsCache {
 	return &dnsCache{
 		byIP:    make(map[string]cachedDomain),
-		queries: make(map[uint16]string),
+		queries: make(map[uint16]cachedQuery),
 	}
 }
 
@@ -98,20 +109,38 @@ func (c *dnsCache) rememberQuery(id uint16, host string) {
 	if host == "" {
 		return
 	}
+	now := time.Now()
 	c.mutex.Lock()
-	c.queries[id] = host
+	if len(c.queries) >= dnsQueriesMaxEntries {
+		for qid, entry := range c.queries {
+			if now.After(entry.expiresAt) {
+				delete(c.queries, qid)
+			}
+		}
+		if len(c.queries) >= dnsQueriesMaxEntries {
+			clear(c.queries)
+		}
+	}
+	c.queries[id] = cachedQuery{host: host, expiresAt: now.Add(dnsQueryTTL)}
+	c.mutex.Unlock()
+}
+
+func (c *dnsCache) forgetQuery(id uint16) {
+	c.mutex.Lock()
+	delete(c.queries, id)
 	c.mutex.Unlock()
 }
 
 func (c *dnsCache) rememberAnswers(id uint16, addresses []string, ttl time.Duration) {
+	now := time.Now()
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	host := c.queries[id]
+	query, ok := c.queries[id]
 	delete(c.queries, id)
-	if host == "" {
+	if !ok || query.host == "" || now.After(query.expiresAt) {
 		return
 	}
-	c.rememberResolvedLocked(host, addresses, ttl)
+	c.rememberResolvedLocked(query.host, addresses, ttl)
 }
 
 func (c *dnsCache) rememberResolved(host string, addresses []string, ttl time.Duration) {
@@ -128,7 +157,27 @@ func (c *dnsCache) rememberResolvedLocked(host string, addresses []string, ttl t
 	if ttl <= 0 || ttl > 24*time.Hour {
 		ttl = 10 * time.Minute
 	}
-	entry := cachedDomain{host: host, expiresAt: time.Now().Add(ttl)}
+	now := time.Now()
+	if len(c.byIP)+len(addresses) > dnsCacheMaxEntries {
+		for ip, entry := range c.byIP {
+			if now.After(entry.expiresAt) {
+				delete(c.byIP, ip)
+			}
+		}
+		if len(c.byIP)+len(addresses) > dnsCacheMaxEntries {
+			// Drop half to bound memory under sustained churn.
+			dropped := 0
+			target := len(c.byIP) / 2
+			for ip := range c.byIP {
+				delete(c.byIP, ip)
+				dropped++
+				if dropped >= target {
+					break
+				}
+			}
+		}
+	}
+	entry := cachedDomain{host: host, expiresAt: now.Add(ttl)}
 	for _, address := range addresses {
 		c.byIP[address] = entry
 	}

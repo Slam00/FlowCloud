@@ -29,47 +29,93 @@ import (
 
 var bridgeState struct {
 	sync.Mutex
-	router  *flowRouter
-	err     string
-	options routerOptions
+	router   *flowRouter
+	starting bool
+	err      string
+	options  routerOptions
+}
+
+func recordBridgePanic(where string, recovered any) {
+	message := sanitizeJNIUTF8(fmt.Sprintf("%s panic: %v", where, recovered))
+	flowRouterLogf("%s", message)
+	bridgeState.Lock()
+	bridgeState.err = message
+	bridgeState.Unlock()
+}
+
+func goStringSafe(value *C.char) string {
+	if value == nil {
+		return ""
+	}
+	return C.GoString(value)
 }
 
 func init() {
 	flowRouterLogSink = func(text string) {
-		message := C.CString(text)
+		message := C.CString(sanitizeJNIUTF8(text))
 		defer C.free(unsafe.Pointer(message))
 		C.flow_router_log(message)
 	}
 }
 
 //export FlowRouterStart
-func FlowRouterStart(listenAddress, byeDPIAddress, dnsRelayAddress, warpRulesText, byeDPIRulesText, warpJSON *C.char) C.int {
+func FlowRouterStart(listenAddress, byeDPIAddress, dnsRelayAddress, warpRulesText, byeDPIRulesText, warpJSON *C.char) (code C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			recordBridgePanic("FlowRouterStart", r)
+			code = -99
+		}
+	}()
 	bridgeState.Lock()
-	defer bridgeState.Unlock()
-	if bridgeState.router != nil {
+	if bridgeState.router != nil || bridgeState.starting {
 		bridgeState.err = "router is already running"
+		bridgeState.Unlock()
 		return -1
 	}
+	options := bridgeState.options
 	router, err := newFlowRouter(
-		C.GoString(listenAddress),
-		C.GoString(byeDPIAddress),
-		C.GoString(dnsRelayAddress),
-		C.GoString(warpRulesText),
-		C.GoString(byeDPIRulesText),
-		C.GoString(warpJSON),
-		bridgeState.options,
+		goStringSafe(listenAddress),
+		goStringSafe(byeDPIAddress),
+		goStringSafe(dnsRelayAddress),
+		goStringSafe(warpRulesText),
+		goStringSafe(byeDPIRulesText),
+		goStringSafe(warpJSON),
+		options,
 	)
 	if err != nil {
-		bridgeState.err = err.Error()
+		bridgeState.err = sanitizeJNIUTF8(err.Error())
+		bridgeState.Unlock()
 		return -2
 	}
-	if err = router.start(); err != nil {
+	// Publish router before running the potentially multi-second WARP preflight
+	// so FlowRouterStop can cancel startup immediately without blocking on bridgeState.
+	bridgeState.router = router
+	bridgeState.starting = true
+	bridgeState.err = ""
+	bridgeState.Unlock()
+
+	err = router.start()
+
+	bridgeState.Lock()
+	bridgeState.starting = false
+	stillCurrent := bridgeState.router == router
+	if err != nil {
+		if stillCurrent {
+			bridgeState.router = nil
+		}
+		bridgeState.err = sanitizeJNIUTF8(err.Error())
+		bridgeState.Unlock()
 		router.close()
-		bridgeState.err = err.Error()
 		return -3
 	}
-	bridgeState.router = router
+	if !stillCurrent {
+		bridgeState.err = "router stopped during startup"
+		bridgeState.Unlock()
+		router.close()
+		return -4
+	}
 	bridgeState.err = ""
+	bridgeState.Unlock()
 	return 0
 }
 
@@ -80,7 +126,7 @@ func setFlowRouterOptions(optionsJSON string) int {
 	bridgeState.Lock()
 	defer bridgeState.Unlock()
 	if err != nil {
-		bridgeState.err = err.Error()
+		bridgeState.err = sanitizeJNIUTF8(err.Error())
 		return -1
 	}
 	bridgeState.options = options
@@ -88,12 +134,23 @@ func setFlowRouterOptions(optionsJSON string) int {
 }
 
 //export FlowRouterSetOptions
-func FlowRouterSetOptions(optionsJSON *C.char) C.int {
-	return C.int(setFlowRouterOptions(C.GoString(optionsJSON)))
+func FlowRouterSetOptions(optionsJSON *C.char) (code C.int) {
+	defer func() {
+		if r := recover(); r != nil {
+			recordBridgePanic("FlowRouterSetOptions", r)
+			code = -99
+		}
+	}()
+	return C.int(setFlowRouterOptions(goStringSafe(optionsJSON)))
 }
 
 //export FlowRouterStop
 func FlowRouterStop() {
+	defer func() {
+		if r := recover(); r != nil {
+			recordBridgePanic("FlowRouterStop", r)
+		}
+	}()
 	bridgeState.Lock()
 	router := bridgeState.router
 	bridgeState.router = nil
@@ -104,17 +161,29 @@ func FlowRouterStop() {
 }
 
 //export FlowRouterLastError
-func FlowRouterLastError() *C.char {
+func FlowRouterLastError() (out *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			recordBridgePanic("FlowRouterLastError", r)
+			out = C.CString("internal error")
+		}
+	}()
 	bridgeState.Lock()
 	defer bridgeState.Unlock()
 	if bridgeState.err == "" {
 		return C.CString("")
 	}
-	return C.CString(fmt.Sprintf("%s", bridgeState.err))
+	return C.CString(sanitizeJNIUTF8(bridgeState.err))
 }
 
 //export FlowRouterDrainDiagnostics
-func FlowRouterDrainDiagnostics() *C.char {
+func FlowRouterDrainDiagnostics() (out *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			recordBridgePanic("FlowRouterDrainDiagnostics", r)
+			out = C.CString("")
+		}
+	}()
 	return C.CString(drainFlowRouterDiagnostics())
 }
 
@@ -133,8 +202,14 @@ func flowRouterWarpState() string {
 }
 
 //export FlowRouterWarpState
-func FlowRouterWarpState() *C.char {
-	return C.CString(flowRouterWarpState())
+func FlowRouterWarpState() (out *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			recordBridgePanic("FlowRouterWarpState", r)
+			out = C.CString("unavailable")
+		}
+	}()
+	return C.CString(sanitizeJNIUTF8(flowRouterWarpState()))
 }
 
 // flowRouterWarpInfo returns warpInfo as JSON. With measurePing it blocks for
@@ -151,15 +226,21 @@ func flowRouterWarpInfo(measurePing bool) string {
 	if err != nil {
 		return `{"state":"unavailable","ping_ms":-1}`
 	}
-	return string(payload)
+	return sanitizeJNIUTF8(string(payload))
 }
 
 //export FlowRouterGenerateKeyPair
-func FlowRouterGenerateKeyPair() *C.char {
+func FlowRouterGenerateKeyPair() (out *C.char) {
+	defer func() {
+		if r := recover(); r != nil {
+			recordBridgePanic("FlowRouterGenerateKeyPair", r)
+			out = C.CString("")
+		}
+	}()
 	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		bridgeState.Lock()
-		bridgeState.err = fmt.Sprintf("generate WireGuard key: %v", err)
+		bridgeState.err = sanitizeJNIUTF8(fmt.Sprintf("generate WireGuard key: %v", err))
 		bridgeState.Unlock()
 		return C.CString("")
 	}
@@ -169,7 +250,7 @@ func FlowRouterGenerateKeyPair() *C.char {
 	})
 	if err != nil {
 		bridgeState.Lock()
-		bridgeState.err = fmt.Sprintf("encode WireGuard key: %v", err)
+		bridgeState.err = sanitizeJNIUTF8(fmt.Sprintf("encode WireGuard key: %v", err))
 		bridgeState.Unlock()
 		return C.CString("")
 	}

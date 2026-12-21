@@ -38,6 +38,12 @@ type routerOptions struct {
 	// go through WARP like the WARP lists, and no destination falls back to
 	// ByeDPI. Absent means true.
 	AutoByeDPI *bool `json:"auto_byedpi,omitempty"`
+	// MasqueSNI overrides the TLS SNI used for MASQUE H3/H2 handshakes
+	// (defaults to speed.cloudflare.com when empty).
+	MasqueSNI string `json:"masque_sni,omitempty"`
+	// MasqueL4 enables experimental HTTP/3 TCP CONNECT directly over MASQUE
+	// (consumer-masque-proxy.cloudflareclient.com), bypassing gVisor for TCP.
+	MasqueL4 bool `json:"masque_l4,omitempty"`
 }
 
 func parseRouterOptions(text string) (routerOptions, error) {
@@ -157,7 +163,7 @@ func classifyInitial(data []byte) initialKind {
 		return initialTLS
 	}
 	for _, method := range [][]byte{[]byte("GET "), []byte("HEAD "), []byte("OPTIONS ")} {
-		if bytes.HasPrefix(data, method) && bytes.Contains(data, []byte("\r\n\r\n")) {
+		if bytes.HasPrefix(data, method) && bytes.Index(data, []byte("\r\n\r\n")) == len(data)-4 {
 			return initialHTTP
 		}
 	}
@@ -168,9 +174,15 @@ var errProbeRejected = errors.New("unexpected first response")
 
 // probeFirstResponse waits for the server's first bytes after the replayable
 // initial flight was written. It returns the bytes read so they can be relayed.
-func probeFirstResponse(connection net.Conn, kind initialKind, deadline time.Time) ([]byte, error) {
+func probeFirstResponse(ctx context.Context, connection net.Conn, kind initialKind, deadline time.Time) ([]byte, error) {
 	_ = connection.SetReadDeadline(deadline)
-	defer connection.SetReadDeadline(time.Time{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = connection.SetReadDeadline(time.Now())
+	})
+	defer func() {
+		stopCancel()
+		_ = connection.SetReadDeadline(time.Time{})
+	}()
 	need := 1
 	if kind == initialTLS {
 		need = 6 // record header + handshake type
@@ -299,9 +311,16 @@ func (r *flowRouter) connectWithFallbackContext(
 		upstream, err := dial(ctx, route, target)
 		cancel()
 		if err == nil && !last && kind != initialOpaque {
-			if _, err = upstream.Write(initial); err == nil {
+			_ = upstream.SetWriteDeadline(attemptDeadline)
+			stopWriteCancel := context.AfterFunc(parent, func() {
+				_ = upstream.SetWriteDeadline(time.Now())
+			})
+			_, err = upstream.Write(initial)
+			stopWriteCancel()
+			_ = upstream.SetWriteDeadline(time.Time{})
+			if err == nil {
 				var response []byte
-				response, err = probeFirstResponse(upstream, kind, attemptDeadline)
+				response, err = probeFirstResponse(parent, upstream, kind, attemptDeadline)
 				if err == nil {
 					result.upstream = upstream
 					result.route = route

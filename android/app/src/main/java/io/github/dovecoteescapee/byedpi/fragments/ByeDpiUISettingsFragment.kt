@@ -44,6 +44,7 @@ class ByeDpiUISettingsFragment : PreferenceFragmentCompat() {
             2 * Short.MAX_VALUE,
         )
 
+        setEditTextPreferenceListener("byedpi_oob_data") { it.length == 1 }
         findPreferenceNotNull<EditTextPreference>("byedpi_oob_data")
             .setOnBindEditTextListener {
                 it.filters = arrayOf(android.text.InputFilter.LengthFilter(1))

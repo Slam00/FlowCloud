@@ -80,7 +80,7 @@ class ByeDpiProxyUIPreferences(
     val splitAtHost: Boolean = splitAtHost ?: false
     val fakeTtl: Int = fakeTtl ?: 8
     val fakeSni: String = fakeSni ?: "www.iana.org"
-    val oobChar: Byte = (oobChar ?: "a")[0].code.toByte()
+    val oobChar: Byte = (oobChar?.firstOrNull() ?: 'a').code.toByte()
     val hostMixedCase: Boolean = hostMixedCase ?: false
     val domainMixedCase: Boolean = domainMixedCase ?: false
     val hostRemoveSpaces: Boolean = hostRemoveSpaces ?: false
@@ -118,10 +118,10 @@ class ByeDpiProxyUIPreferences(
         hostMixedCase = preferences.getBoolean("byedpi_host_mixed_case", false),
         domainMixedCase = preferences.getBoolean("byedpi_domain_mixed_case", false),
         hostRemoveSpaces = preferences.getBoolean("byedpi_host_remove_spaces", false),
-        tlsRecordSplit = preferences.getBoolean("byedpi_tlsrec_enabled", false),
+        tlsRecordSplit = preferences.getBoolean("byedpi_tlsrec_enabled", true),
         tlsRecordSplitPosition = preferences.getString("byedpi_tlsrec_position", null)
             ?.toIntOrNull(),
-        tlsRecordSplitAtSni = preferences.getBoolean("byedpi_tlsrec_at_sni", false),
+        tlsRecordSplitAtSni = preferences.getBoolean("byedpi_tlsrec_at_sni", true),
         hostsMode = preferences.getString("byedpi_hosts_mode", null)
             ?.let { HostsMode.fromName(it) },
         hosts = preferences.getString("byedpi_hosts_mode", null)?.let {
