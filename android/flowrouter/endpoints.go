@@ -253,7 +253,8 @@ func (c *endpointCache) poolColo(network, endpoint string) string {
 	return c.colos[poolColoKey(network, endpoint)]
 }
 
-// noteColo remembers where an endpoint's /24 exits on network.
+// noteColo remembers where an endpoint's /24 exits on network and refreshes
+// any cached entries in that pool whose colo was missing or stale.
 func (c *endpointCache) noteColo(network, endpoint, colo string) {
 	key := poolColoKey(network, endpoint)
 	if c == nil || key == "" || colo == "" {
@@ -267,6 +268,12 @@ func (c *endpointCache) noteColo(network, endpoint, colo string) {
 	changed := previous != colo && (known || len(c.colos) < poolColosMax)
 	if changed {
 		c.colos[key] = colo
+	}
+	for index := range c.entries {
+		if poolColoKey(c.entries[index].Network, c.entries[index].Endpoint) == key && c.entries[index].Colo != colo {
+			c.entries[index].Colo = colo
+			changed = true
+		}
 	}
 	c.mutex.Unlock()
 	if changed {

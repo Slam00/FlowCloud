@@ -138,6 +138,15 @@ func (c *trackedConn) Close() error {
 	return c.Conn.Close()
 }
 
+// CloseWrite preserves TCP half-close through the tracking wrapper so
+// closeWrite/countingConn do not hard-close a socket when one side sends FIN.
+func (c *trackedConn) CloseWrite() error {
+	if writer, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return writer.CloseWrite()
+	}
+	return c.Close()
+}
+
 func (t *trackedConns) wrap(connection net.Conn) net.Conn {
 	wrapped := &trackedConn{Conn: connection, owner: t}
 	t.mutex.Lock()

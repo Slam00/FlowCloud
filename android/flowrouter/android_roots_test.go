@@ -165,3 +165,74 @@ func TestHandleConnectRejectsIPv6WarpBeforeProvisionalSuccess(t *testing.T) {
 		t.Fatal("router.handle did not exit after rejecting IPv6 WARP target")
 	}
 }
+
+func TestParseTraceColoHandlesRedirectCFRayAndTraceBody(t *testing.T) {
+	redirect := "HTTP/1.1 301 Moved Permanently\r\n" +
+		"Server: cloudflare\r\n" +
+		"Location: https://1.1.1.1/cdn-cgi/trace\r\n" +
+		"CF-RAY: a6d8f3a10fbbe492-DME\r\n\r\n" +
+		"<html>301</html>"
+	if got := parseTraceColo(redirect); got != "DME" {
+		t.Fatalf("parseTraceColo(301 CF-RAY) = %q, want DME", got)
+	}
+
+	traceBody := "HTTP/1.1 200 OK\r\nCF-RAY: 1234abcd-LED\r\n\r\nfl=123\nh=1.1.1.1\ncolo=ARN\nloc=SE\n"
+	if got := parseTraceColo(traceBody); got != "ARN" {
+		t.Fatalf("parseTraceColo(body+CF-RAY) = %q, want ARN (body colo takes precedence)", got)
+	}
+
+	lowerHeader := "HTTP/1.1 301 Moved Permanently\r\ncf-ray: 99ff00-hel\r\n\r\n"
+	if got := parseTraceColo(lowerHeader); got != "HEL" {
+		t.Fatalf("parseTraceColo(lowercase cf-ray) = %q, want HEL", got)
+	}
+
+	if got := parseTraceColo("HTTP/1.1 200 OK\r\n\r\nno colo here"); got != "" {
+		t.Fatalf("parseTraceColo(empty) = %q, want empty", got)
+	}
+}
+
+func TestEndpointCacheNoteColoUpdatesMatchingEntries(t *testing.T) {
+	cache := newEndpointCache("")
+	candidate := warpCandidate{endpoint: "8.47.69.236:2408", transport: transportAWG}
+	cache.rememberEvaluated("wifi", candidate, 30*time.Millisecond, "", true)
+	cache.noteColo("wifi", "8.47.69.10:2408", "DME")
+
+	snap := cache.snapshot()
+	if len(snap) != 1 || snap[0].Colo != "DME" {
+		t.Fatalf("expected cached entry colo to update to DME, got %+v", snap)
+	}
+	if got := cache.poolColo("wifi", "8.47.69.236:2408"); got != "DME" {
+		t.Fatalf("poolColo = %q, want DME", got)
+	}
+}
+
+type fakeHalfCloseConn struct {
+	net.Conn
+	closeWriteCalled bool
+	closeCalled      bool
+}
+
+func (f *fakeHalfCloseConn) CloseWrite() error {
+	f.closeWriteCalled = true
+	return nil
+}
+
+func (f *fakeHalfCloseConn) Close() error {
+	f.closeCalled = true
+	return nil
+}
+
+func TestTrackedConnForwardsCloseWrite(t *testing.T) {
+	var tracker trackedConns
+	base := &fakeHalfCloseConn{}
+	wrapped := tracker.wrap(base)
+	counted := &countingConn{Conn: wrapped, stats: newConnStats(time.Now())}
+
+	closeWrite(counted)
+	if !base.closeWriteCalled {
+		t.Fatal("expected CloseWrite to be forwarded through countingConn + trackedConn")
+	}
+	if base.closeCalled {
+		t.Fatal("expected Close NOT to be called when underlying conn supports CloseWrite")
+	}
+}

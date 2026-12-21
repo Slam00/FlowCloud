@@ -207,7 +207,8 @@ func selectWarpEvaluations(
 		if fast == warpFastPathTries || !enoughFor(warpSiteStageCost) {
 			break
 		}
-		if entry.Network != network || !entry.Sites || warpAvoided(entry.Colo) {
+		if entry.Network != network || !entry.Sites ||
+			warpAvoided(entry.Colo) || warpAvoided(cache.poolColo(network, entry.Endpoint)) {
 			continue
 		}
 		if exclude.endpoint != "" && entry.Endpoint == exclude.endpoint && entry.Transport == exclude.transport {
@@ -219,10 +220,15 @@ func selectWarpEvaluations(
 		fast++
 		candidate := warpCandidate{endpoint: entry.Endpoint, profile: entry.Profile, source: sourceCached, transport: entry.Transport}
 		tried[candidate.endpoint+"|"+candidate.transport.String()] = true
-		evaluation := evaluateWarp(budgetContext, probing, candidate, resolver, sites, false)
+		evaluation := evaluateWarp(budgetContext, probing, candidate, resolver, sites, entry.Colo == "")
 		if evaluation.err != nil {
 			cache.fail(network, candidate)
 			flowRouterLogf("WARP cached pair %s failed: %v", candidate.endpoint, evaluation.err)
+			continue
+		}
+		if evaluation.sites < 0 {
+			cache.noteColo(network, candidate.endpoint, evaluation.colo)
+			flowRouterLogf("WARP cached pair %s exits in avoided %s; skipping", candidate.endpoint, evaluation.colo)
 			continue
 		}
 		record(evaluation)
@@ -450,7 +456,17 @@ func evaluateWarp(
 }
 
 // warpTraceColo reads the Cloudflare location the tunnel exits from.
+// Plain HTTP http://1.1.1.1/cdn-cgi/trace now returns a 301 redirect whose
+// CF-RAY header carries "-<COLO>" in 1 RTT without TLS overhead; if absent,
+// fall back to HTTPS /cdn-cgi/trace and parse colo=.
 func warpTraceColo(ctx context.Context, tunnel *warpTunnel) string {
+	if colo := warpTraceColoHTTP(ctx, tunnel); colo != "" {
+		return colo
+	}
+	return warpTraceColoHTTPS(ctx, tunnel)
+}
+
+func warpTraceColoHTTP(ctx context.Context, tunnel *warpTunnel) string {
 	connection, err := tunnel.dialRaw(ctx, "tcp", warpDataTarget)
 	if err != nil {
 		return ""
@@ -467,12 +483,67 @@ func warpTraceColo(ctx context.Context, tunnel *warpTunnel) string {
 		return ""
 	}
 	body, _ := io.ReadAll(io.LimitReader(connection, 4096))
-	for _, line := range strings.Split(string(body), "\n") {
-		if colo, ok := strings.CutPrefix(strings.TrimSpace(line), "colo="); ok {
-			return colo
+	return parseTraceColo(string(body))
+}
+
+func warpTraceColoHTTPS(ctx context.Context, tunnel *warpTunnel) string {
+	connection, err := tunnel.dialRaw(ctx, "tcp", "1.1.1.1:443")
+	if err != nil {
+		return ""
+	}
+	defer connection.Close()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = connection.Close()
+	})
+	defer stopCancel()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = connection.SetDeadline(deadline)
+	}
+	secure := tls.Client(connection, probeTLSConfig("1.1.1.1"))
+	if err = secure.HandshakeContext(ctx); err != nil {
+		return ""
+	}
+	if _, err = io.WriteString(secure, "GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n"); err != nil {
+		return ""
+	}
+	body, _ := io.ReadAll(io.LimitReader(secure, 4096))
+	return parseTraceColo(string(body))
+}
+
+// parseTraceColo extracts the Cloudflare 3-letter IATA colo code from either
+// a /cdn-cgi/trace body ("colo=ARN") or an HTTP response header ("CF-RAY: <hex>-ARN").
+func parseTraceColo(response string) string {
+	var rayColo string
+	for _, rawLine := range strings.Split(response, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if colo, ok := strings.CutPrefix(line, "colo="); ok {
+			if code := cleanColoCode(colo); code != "" {
+				return code
+			}
+		}
+		if len(line) > 7 && strings.EqualFold(line[:7], "cf-ray:") {
+			value := strings.TrimSpace(line[7:])
+			if dash := strings.LastIndexByte(value, '-'); dash >= 0 {
+				if code := cleanColoCode(value[dash+1:]); code != "" {
+					rayColo = code
+				}
+			}
 		}
 	}
-	return ""
+	return rayColo
+}
+
+func cleanColoCode(raw string) string {
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	if len(code) != 3 {
+		return ""
+	}
+	for i := 0; i < 3; i++ {
+		if code[i] < 'A' || code[i] > 'Z' {
+			return ""
+		}
+	}
+	return code
 }
 
 // httpsCheck opens host through the tunnel at address and waits for a valid
